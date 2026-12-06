@@ -351,3 +351,68 @@ def test_run_histories_stage_reads_roster_from_packet_source(tmp_path):
     assert report["burst_handles"] == ["fixture_known_riser"]
     assert not (out_dir / "rising_candidates.jsonl").exists() or (
         JsonlStore("rising_candidates", base=str(out_dir)).read_all() == [])
+
+
+# --- task 26: MAD decides the probation demotion ------------------------------
+
+def test_severe_mad_flop_counts_double_toward_demotion():
+    state = update_probation_state(None, burst=True, below_median=False, now=NOW)
+    prev = _prev(**state)
+    prev.below_median_streak = 3
+    # z=-3.0: a severe MAD flop counts double -> streak 3+2=5 -> demoted.
+    out = update_probation_state(prev, burst=False, below_median=True, now=NOW,
+                                 below_median_z=-3.0)
+    assert out["probation_state"] == "demoted"
+    assert out["below_median_streak"] == 5
+
+
+def test_mild_below_median_run_counts_single():
+    state = update_probation_state(None, burst=True, below_median=False, now=NOW)
+    prev = _prev(**state)
+    prev.below_median_streak = 3
+    # Same below-median run, but z=-1.0 (wide MAD): single step, still probation.
+    out = update_probation_state(prev, burst=False, below_median=True, now=NOW,
+                                 below_median_z=-1.0)
+    assert out["probation_state"] == "probation"
+    assert out["below_median_streak"] == 4
+
+
+def test_mad_demotes_through_real_history_build():
+    # 5 posts/week for 5 weeks, then 1 this week: weekly buckets
+    # [5,5,5,5,5,1] -> median 5, MAD 0, own_z = -4.0 (severe MAD flop).
+    packets = [pkt("fixture_x", days_ago=0.0)]
+    for week in range(1, 6):
+        for j in range(5):
+            packets.append(
+                pkt("fixture_x", days_ago=7.0 * week + 1.0 + 0.5 * j))
+    prev = CreatorHistory(
+        creator_key="youtube:fixture_x", display_handle="fixture_x",
+        probation_state="probation", below_median_streak=3,
+        probation_started_at=ts(1), probation_expires_at=ts(-13))
+    histories, _ = build_creator_histories(
+        packets, now=NOW, previous={"youtube:fixture_x": prev})
+    assert len(histories) == 1
+    assert histories[0].own_baseline_z == -4.0
+    assert histories[0].probation_state == "demoted"
+    assert histories[0].below_median_streak == 5
+
+
+def test_wide_mad_history_build_stays_on_probation():
+    # Weekly buckets [9,1,9,1,9,1] -> median 5, MAD 4, own_z = -1.0:
+    # below median but NOT severe, so the streak moves by one only.
+    packets = [pkt("fixture_x", days_ago=0.0)]
+    counts = [9, 1, 9, 1, 9]
+    for week, count in enumerate(counts, start=1):
+        for j in range(count):
+            packets.append(
+                pkt("fixture_x", days_ago=7.0 * week + 1.0 + 0.5 * j))
+    prev = CreatorHistory(
+        creator_key="youtube:fixture_x", display_handle="fixture_x",
+        probation_state="probation", below_median_streak=3,
+        probation_started_at=ts(1), probation_expires_at=ts(-13))
+    histories, _ = build_creator_histories(
+        packets, now=NOW, previous={"youtube:fixture_x": prev})
+    assert len(histories) == 1
+    assert histories[0].own_baseline_z == -1.0
+    assert histories[0].probation_state == "probation"
+    assert histories[0].below_median_streak == 4

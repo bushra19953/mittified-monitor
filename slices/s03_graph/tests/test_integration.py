@@ -72,7 +72,7 @@ def test_slice_end_to_end(tmp_path):
     #    graduates on two independent spikes.
     wl = ProbationWatchlist()
     entry = wl.place("fixture_rising_beats_fixture", views=120_000, subscribers=45_000,
-                     in_roster=False, at=T0)
+                     in_roster=False, at=T0, region="PK")
     assert entry is not None and entry.status == "probation"
     assert wl.record_spike("fixture_rising_beats_fixture", "vid_beats_001", T0) == "probation"
     assert wl.record_spike("fixture_rising_beats_fixture", "vid_beats_002", T30H) == "graduated"

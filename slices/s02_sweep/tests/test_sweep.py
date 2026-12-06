@@ -158,3 +158,186 @@ def test_two_feeds_same_surface_both_run(tmp_path):
     assert len(stored) == 4
     assert {r["creator_handle"] for r in stored} == {
         "creator_alpha", "creator_beta"}
+
+
+# --- Pillar 1 close-out wiring (tasks 2, 15, 19, 20) ---------------------
+
+# NOTE: `sweep` inserts the slices/ dir on sys.path at import time, so
+# the sibling s01 module imports below work in this test context too.
+from s01_foundation.sessions import IsolatedSession, SessionExpired  # noqa: E402
+
+
+class ExpiringAdapter:
+    """Adapter whose session dies mid-poll (task 2 simulation)."""
+
+    surface = "youtube"
+
+    def __init__(self):
+        self.polled = 0
+
+    def poll(self, ctx):
+        self.polled += 1
+        raise SessionExpired("isolated session expired mid-poll")
+
+
+def _rss_fallback_adapter(feed_bytes):
+    from rss import RssAdapter
+
+    return RssAdapter("https://www.example.com/feed/alpha", surface="youtube",
+                      opener=lambda url: feed_bytes, sleep=lambda s: None,
+                      min_interval_s=0)
+
+
+def test_session_expiry_mid_poll_falls_back_and_sweep_continues(tmp_path):
+    """Task 2: a session dying mid-poll switches the surface to its
+    unauthenticated fallback (RSS) and the sweep continues — the x
+    adapter after it still runs."""
+    with open(os.path.join(FIXTURES, "sample_rss.xml"), "rb") as f:
+        feed = f.read()
+    session = IsolatedSession(profile_dir=str(tmp_path / "sessions"))
+    runner = SweepRunner(
+        base=str(tmp_path), session=session,
+        fallback_adapters={"youtube": _rss_fallback_adapter(feed)})
+    expiring = ExpiringAdapter()
+    report = runner.run(
+        [expiring, RecordedSampleAdapter("x", _fixture_path())], now=NOW)
+    assert expiring.polled == 1
+    assert report.fallbacks == ["youtube"]
+    assert report.failed_surfaces == []
+    # 2 RSS fallback packets + 1 x fixture packet; the unattributed x
+    # packet is still blocked exactly as in a normal pass.
+    assert report.total_packets == 3
+    assert report.blocked == 1
+    outcome = [o for o in report.outcomes if o.surface == "youtube"][0]
+    assert outcome.status == "ok" and outcome.packets == 2
+    assert "session expired" in outcome.reason
+    assert "rss" in outcome.reason
+    assert "no login" in outcome.reason
+
+
+def test_session_expiry_pre_poll_without_fallback_adapter(tmp_path):
+    """Task 2: the pre-poll expiry predicate skips the login-gated
+    adapter, records the unauthenticated plan, and the sweep goes on."""
+    runner = SweepRunner(
+        base=str(tmp_path),
+        session_expired=lambda surface: surface == "x")
+    report = runner.run(
+        [RecordedSampleAdapter("youtube", _fixture_path()),
+         RecordedSampleAdapter("x", _fixture_path())], now=NOW)
+    assert report.fallbacks == ["x"]
+    assert report.total_packets == 1  # youtube only; x fell back
+    outcome = [o for o in report.outcomes if o.surface == "x"][0]
+    assert outcome.status == "ok" and outcome.packets == 0
+    assert "session expired" in outcome.reason
+    assert "public_search" in outcome.reason  # x fallback mode
+    assert "no fallback adapter" in outcome.reason
+
+
+def test_prune_clip_cache_runs_as_sweep_post_step(tmp_path):
+    """Task 15: every sweep ends by pruning stale clip caches on the
+    retention window — the old rejected file is deleted, the fresh one
+    and the pass itself are untouched."""
+    cache = tmp_path / "clip_cache"
+    cache.mkdir()
+    stale = cache / "old_rejected.mp4"
+    stale.write_text("clip bytes", encoding="utf-8")
+    fresh = cache / "new_rejected.mp4"
+    fresh.write_text("clip bytes", encoding="utf-8")
+    with open(cache / "manifest.jsonl", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"file": "old_rejected.mp4", "kind": "cache",
+                            "story_status": "rejected",
+                            "created_at": "2026-10-01T00:00:00+00:00"}) + "\n")
+        f.write(json.dumps({"file": "new_rejected.mp4", "kind": "cache",
+                            "story_status": "rejected",
+                            "created_at": "2026-11-25T00:00:00+00:00"}) + "\n")
+    report = SweepRunner(base=str(tmp_path), retention_days=30).run(
+        [RecordedSampleAdapter("youtube", _fixture_path())], now=NOW)
+    assert report.total_packets == 1
+    assert report.pruned_clips == 1
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_handle_pruner_runs_in_cycle(tmp_path):
+    """Task 19: scheduler states feed the dead-handle pruner after the
+    pass — the 3-zero-cycle instagram handle is pruned and cold-logged,
+    the active youtube handle is kept and its counter reset."""
+    import random
+
+    from config import default_config
+    from schedule import CycleScheduler, HandleState
+
+    cfg = default_config()
+    state_path = str(tmp_path / "handle_states.json")
+    scheduler = CycleScheduler(cfg, state_path=state_path,
+                               rng=random.Random(7))
+    scheduler.save_states([
+        HandleState(handle="dead_ig", surface="instagram",
+                    consecutive_zero_cycles=3, mentions_in_window=0,
+                    last_poll_at="2026-12-01T08:00:00+00:00"),
+        HandleState(handle="live_yt", surface="youtube",
+                    consecutive_zero_cycles=0, mentions_in_window=0,
+                    last_poll_at="2026-12-01T08:00:00+00:00"),
+    ])
+    # Only a youtube adapter runs: instagram sees zero activity, so the
+    # dead handle's count grows to 4 and it is pruned; youtube activity
+    # resets the live handle's counter.
+    runner = SweepRunner(base=str(tmp_path), scheduler=scheduler)
+    report = runner.run(
+        [RecordedSampleAdapter("youtube", _fixture_path())], now=NOW)
+    assert report.total_packets == 1
+    assert report.pruned_handles == ["dead_ig"]
+    kept = scheduler.load_states()
+    assert [s.handle for s in kept] == ["live_yt"]
+    assert kept[0].consecutive_zero_cycles == 0
+    cold = _read_jsonl(str(tmp_path), "cold_handles")
+    assert len(cold) == 1 and cold[0]["handle"] == "dead_ig"
+    assert "4 consecutive zero-activity cycles" in cold[0]["reason"]
+
+
+def test_raw_backup_stored_for_kept_packets(tmp_path):
+    """Task 20: every kept packet gets a write-once raw backup through
+    the wired path — store + verify round-trip, and a repeat pass
+    stores neither a packet nor a second backup."""
+    from raw_backup import RawBackupStore
+
+    report = SweepRunner(base=str(tmp_path)).run(
+        [RecordedSampleAdapter("youtube", _fixture_path())], now=NOW)
+    assert report.raw_backups == 1
+    assert report.raw_backup_errors == 0
+    stored = _read_jsonl(str(tmp_path), "packets")
+    assert len(stored) == 1
+    assert stored[0]["packet_id"] == "pkt-alpha-001"
+    assert stored[0]["raw_path"].endswith("pkt-alpha-001.json")
+    assert os.path.exists(stored[0]["raw_path"])
+    store = RawBackupStore(base=str(tmp_path))
+    assert store.verify("pkt-alpha-001") is True
+    assert json.loads(store.read("pkt-alpha-001"))["packet_id"] \
+        == "pkt-alpha-001"
+    second = SweepRunner(base=str(tmp_path)).run(
+        [RecordedSampleAdapter("youtube", _fixture_path())], now=NOW)
+    assert second.total_packets == 0 and second.raw_backups == 0
+    assert len(_read_jsonl(str(tmp_path), "raw_backup_manifest")) == 1
+
+
+def test_changed_item_same_id_is_not_reingested(tmp_path):
+    """Task 18: dedup suffices without the ChangeDetector on the runner
+    path. A packet id is a stable hash of surface + video id + URL, so
+    an item whose title changed (but id did not) is still skipped — the
+    store never gains a second row for one id, changed or not."""
+    from rss import RssAdapter
+
+    with open(os.path.join(FIXTURES, "sample_rss.xml"), "rb") as f:
+        feed = f.read()
+    changed = feed.replace(b"Creator Alpha tries the new format",
+                           b"Creator Alpha tries the NEW format")
+    first = SweepRunner(base=str(tmp_path)).run(
+        [_rss_fallback_adapter(feed)], now=NOW)
+    assert first.total_packets == 2
+    second = SweepRunner(base=str(tmp_path)).run(
+        [_rss_fallback_adapter(changed)], now=NOW)
+    assert second.total_packets == 0
+    assert second.duplicates == 2
+    stored = _read_jsonl(str(tmp_path), "packets")
+    assert len(stored) == 2
+    assert stored[0]["text"] == "Creator Alpha tries the new format"

@@ -13,6 +13,35 @@ SOP tasks 61, 63, 64 — Pillar 4 (signal-to-noise).
   receipt (earliest origin packet's timestamp + URL) so copycat reaction
   channels never masquerade as fresh news.
 
+FIX 2 (clustering fallback): the entity-first rule above can never fire
+while upstream entity extraction is empty (0 of 1,548 live packets carry
+metrics["entities"]), so cluster_packets also merges on a TEXT fallback
+when the entity rule does not fire:
+  (a) title/text overlap (transcript_overlap) >= 0.25 AND >= 4 shared
+      non-hashtag content tokens AND published dates within 2 days; or
+  (b) same-creator rule: same normalized creator handle on a creator
+      platform (YouTube/Instagram/TikTok/Facebook/X) + >= 1 shared
+      distinctive (len >= 3) non-hashtag content token + same published
+      day. This catches one creator's clip + post of the same drop.
+Threshold justification (measured on the live store, entities stripped):
+  the audit's 0.3 title-Jaccard strands one proven FWICE article whose
+  best peer overlap is 0.261 (rss-9758511085 <-> rss-2026104306, 6 shared
+  content tokens); 0.25 is the lowest threshold that connects all three
+  proven groups (FWICE x7, Rajab Butt court-assault x10, Ducky "Reverse"
+  pair) while 0.20 only grows the largest cluster (43 -> 48 packets) with
+  no proof benefit. The >= 4 shared-content-token floor and the 2-day
+  published window are the over-merge brakes, and the hashtag guard below
+  is what keeps hashtag-soup posts apart (their transcript_overlap can
+  reach 0.67 on tags alone while sharing zero content tokens).
+Hashtag guard: content tokens exclude '#' tags and '@' mentions, so two
+posts whose text is only near-identical hashtags share zero content
+tokens and never merge by either fallback rule. News/podcast feeds are
+excluded from the same-creator rule: an outlet is not a creator — the
+same outlet publishes many unrelated stories a day, and outlet +
+one shared word proved a false merge (Dawn's Adil Raja sentencing story
+chaining onto the Rajab Butt assault cluster via outlet + "youtuber"
+on the same day).
+
 Pure local computation on AssetPacket records (core.models). No network.
 """
 
@@ -20,6 +49,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from mittified_monitor.core.models import AssetPacket, Cluster, Lead
 
@@ -28,6 +58,15 @@ from .normalize import normalize_entity, normalize_tokens
 DEFAULT_TIME_WINDOW_HOURS = 72
 DEFAULT_MIN_SHARED_ENTITIES = 1
 DEFAULT_OVERLAP_THRESHOLD = 0.6
+
+# FIX 2 fallback tuning (see module docstring for the measured justification).
+DEFAULT_FALLBACK_OVERLAP_THRESHOLD = 0.25
+DEFAULT_FALLBACK_MAX_PUBLISHED_GAP_DAYS = 2.0
+DEFAULT_FALLBACK_MIN_SHARED_CONTENT_TOKENS = 4
+# Platforms where creator_handle names a person/account. News/podcast feeds
+# are outlet feeds, not creators, and are excluded from the same-creator
+# rule (see module docstring: the Dawn/Adil Raja false merge).
+SAME_CREATOR_PLATFORMS = frozenset({"youtube", "instagram", "tiktok", "facebook", "x"})
 
 # Small stopword set (English + Roman Urdu) so transcript overlap measures
 # content, not glue words.
@@ -45,10 +84,59 @@ def _parse_ts(ts: str) -> datetime | None:
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
-        return None
+        try:
+            # News feeds carry RFC-2822 dates ("Thu, 03 Dec 2026 06:41:12 GMT").
+            dt = parsedate_to_datetime(ts)
+        except (TypeError, ValueError, OverflowError):
+            return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _effective_date(packet: AssetPacket) -> datetime | None:
+    """Best published date for a packet: metrics["published"] (ISO or
+    RFC-2822), else metrics["posted_at"] (Instagram), else captured_at.
+
+    Capture time is when the sweep saw the packet; published time is when
+    the story happened, so the fallback merge window runs on this date.
+    """
+    metrics = packet.metrics or {}
+    for key in ("published", "posted_at"):
+        raw = metrics.get(key)
+        if raw:
+            dt = _parse_ts(str(raw))
+            if dt is not None:
+                return dt
+    return _parse_ts(packet.captured_at)
+
+
+def content_tokens(text: str) -> set[str]:
+    """Normalized content tokens: stopwords removed, hashtags and @mentions
+    excluded. Tags are routing/labels, not content — two hashtag-soup posts
+    can share 5+ tags and still be about different stories, so they must
+    contribute zero shared content tokens to any merge decision."""
+    return {
+        t
+        for t in normalize_tokens(text)
+        if t not in STOPWORDS and not t.startswith(("#", "@"))
+    }
+
+
+def _same_creator(a: AssetPacket, b: AssetPacket) -> bool:
+    """Same creator account on a creator platform (FIX 2 same-creator rule).
+
+    Handles are compared normalized ("@CreatorAlpha" == "creatoralpha").
+    News/podcast feeds are excluded: an outlet handle names a publisher,
+    not a creator, and repeats across unrelated stories daily.
+    """
+    if (a.platform or "").lower() not in SAME_CREATOR_PLATFORMS:
+        return False
+    if (b.platform or "").lower() not in SAME_CREATOR_PLATFORMS:
+        return False
+    ha = normalize_entity(a.creator_handle or "")
+    hb = normalize_entity(b.creator_handle or "")
+    return bool(ha) and ha == hb
 
 
 def packet_entities(packet: AssetPacket, entity_vocab: set[str] | None = None) -> set[str]:
@@ -82,12 +170,25 @@ def cluster_packets(
     time_window_hours: float = DEFAULT_TIME_WINDOW_HOURS,
     min_shared_entities: int = DEFAULT_MIN_SHARED_ENTITIES,
     entity_vocab: set[str] | None = None,
+    fallback_overlap_threshold: float = DEFAULT_FALLBACK_OVERLAP_THRESHOLD,
+    fallback_max_published_gap_days: float = DEFAULT_FALLBACK_MAX_PUBLISHED_GAP_DAYS,
+    fallback_min_shared_content_tokens: int = DEFAULT_FALLBACK_MIN_SHARED_CONTENT_TOKENS,
 ) -> list[Cluster]:
-    """Union-find clustering by shared entity + time proximity (task 61).
+    """Union-find clustering by shared entity + time proximity (task 61),
+    with the FIX 2 text fallback when the entity rule does not fire.
 
     Two packets join when they share >= min_shared_entities normalized
-    entities AND their capture timestamps are within the window. Packets
-    with no entities form singleton clusters (never merged on keywords).
+    entities AND their capture timestamps are within the window. When
+    that rule does not fire (entity sets empty, or shared entities below
+    threshold), the fallback merges them when EITHER holds:
+      (a) transcript_overlap >= fallback_overlap_threshold AND
+          >= fallback_min_shared_content_tokens shared non-hashtag
+          content tokens AND published dates within
+          fallback_max_published_gap_days; OR
+      (b) same creator account on a creator platform + >= 1 shared
+          distinctive (len >= 3) non-hashtag content token + same
+          published day.
+    Packets with no entities and no fallback match still form singletons.
     """
     n = len(packets)
     parent = list(range(n))
@@ -105,17 +206,39 @@ def cluster_packets(
 
     ent_sets = [packet_entities(p, entity_vocab) for p in packets]
     times = [_parse_ts(p.captured_at) for p in packets]
+    content_sets = [content_tokens(p.text) for p in packets]
+    eff_dates = [_effective_date(p) for p in packets]
 
     for i in range(n):
         for j in range(i + 1, n):
             shared = ent_sets[i] & ent_sets[j]
-            if len(shared) < min_shared_entities:
+            if len(shared) >= min_shared_entities:
+                ti, tj = times[i], times[j]
+                if ti is not None and tj is not None:
+                    gap_hours = abs((ti - tj).total_seconds()) / 3600.0
+                    if gap_hours <= time_window_hours:
+                        union(i, j)
+                        continue
+            # FIX 2 fallback: entity sets empty or shared below threshold.
+            di, dj = eff_dates[i], eff_dates[j]
+            if di is None or dj is None:
                 continue
-            ti, tj = times[i], times[j]
-            if ti is None or tj is None:
+            shared_content = content_sets[i] & content_sets[j]
+            gap_days = abs((di - dj).total_seconds()) / 86400.0
+            if (
+                gap_days <= fallback_max_published_gap_days
+                and len(shared_content) >= fallback_min_shared_content_tokens
+                and transcript_overlap(packets[i].text, packets[j].text)
+                >= fallback_overlap_threshold
+            ):
+                union(i, j)
                 continue
-            gap_hours = abs((ti - tj).total_seconds()) / 3600.0
-            if gap_hours <= time_window_hours:
+            distinctive = {t for t in shared_content if len(t) >= 3}
+            if (
+                distinctive
+                and di.date() == dj.date()
+                and _same_creator(packets[i], packets[j])
+            ):
                 union(i, j)
 
     groups: dict[int, list[int]] = {}

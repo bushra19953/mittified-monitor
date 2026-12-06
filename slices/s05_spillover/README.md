@@ -21,8 +21,8 @@ python -m pytest slices/s05_spillover/ -q     # from project root
 | `origin_trace.py` | 45 | Trace a story to its earliest spark; confidence 1.0 on early-break surfaces (IG/X/FB), 0.7 otherwise; flat-JSON first-break ledger with 30-day rolling ranking. |
 | `podcasts.py` | 46 | Identify long-form podcast/media-talk packets; extract claim sentences (claim verb + roster entity); 2+ entities or an accusation phrase → spillover expected to IG/TikTok/X. |
 | `escalation.py` | 47 | Classify public news packets as fir/court/police/news; FIR → `high_stakes`, court/police → `escalated`; returns None when nothing matches. |
-| `attention.py` | 48 | Shift polling intervals from the first-break ledger: ≥25% first-break rate → 20 min; zero breaks → 24h backoff; budget shares sum to 1.0. |
-| `comment_spikes.py` | 49 | Accusation-phrase spikes (`views k liye`, `suboot`, `fake`, rival handles) as current/baseline rate ratio ≥ 3 with ≥ 3 current comments. |
+| `attention.py` | 48 | Shift polling intervals from the first-break ledger: ≥25% first-break rate → 20 min; zero breaks → 24h backoff; budget shares sum to 1.0. Wired, not just computed: `SweepRunner.apply_attention()` persists `attention.json`, reorders fast surfaces first, scales per-surface caps by budget share, stamps each outcome with its interval; `Pacer.apply_attention()` makes the cycle delay follow the interval. A fresh runner reloads `attention.json`. |
+| `comment_spikes.py` | 49 | Accusation-phrase spikes (`views k liye`, `suboot`, `fake`, rival handles) as current/baseline rate ratio ≥ 3 with ≥ 3 current comments. Phrase matching is variant-folded through s07's task-62 normaliser, so `saboot`/`sabot` floods spike exactly like `suboot` floods. |
 | `parasitic_overlap.py` | 50 | A's fanbase flooding B's comments: overlap ratio + hostile ratio → `turf_war` / `watch` / `none`; needs ≥ 3 shared authors. |
 
 Shared helpers: `textutil.py` (light normalisation, Jaccard, ISO-8601 times),
@@ -44,10 +44,12 @@ Shared helpers: `textutil.py` (light normalisation, Jaccard, ISO-8601 times),
 
 ## Known limits
 
-1. **Full Roman-Urdu variant normalisation is task 62 (slice s07).**
-   This slice uses light normalisation (case/punctuation/whitespace), so
-   spelling variants of the same phrase (e.g. `suboot` vs `saboot`) do not
-   merge here; s07's normaliser should be swapped in when it lands.
+1. **Full Roman-Urdu variant normalisation is task 62 (slice s07) — now
+   wired into task 49 (2026-12-06).** `comment_spikes.py` runs phrase
+   matching through s07's normaliser, so spelling variants of the same
+   phrase (`suboot` vs `saboot`/`sabot`) merge; other s05 modules still
+   use light normalisation only. A local fallback map covers the
+   accusation vocabulary if s07 cannot be imported.
 2. **Instagram Stories are near-invisible to public feeds.** Task 45 names
    Stories as an early-break surface, but a public-only collector can only
    see a Story via a repost, screenshot, or the creator's own cross-post.
@@ -60,8 +62,8 @@ Shared helpers: `textutil.py` (light normalisation, Jaccard, ISO-8601 times),
 
 ## Tests
 
-113 pytest tests, all green (`113 passed`, 2026-12-06 — was 105 before
-the cross-surface correlation module added 8).
+121 pytest tests, all green (`121 passed`, 2026-12-06 — was 113 before
+the task 48 wiring tests (5) and task 49 variant tests (3) were added).
 Fixtures in `tests/fixtures/`
 (`feed_packets.json`, `news_packets.json`, `podcast_packets.json`,
 `comments.json`, `google_news_sample.xml`). No network calls in tests or modules.

@@ -9,10 +9,11 @@ Fingerprint = sha256 hex (first 16 chars) of::
     <entity-a> | <entity-b> | <window-start-iso-date>
 
 where the pair is sorted (order-independent) and the window start is the
-UTC date floored to ``window_days`` blocks since the Unix epoch. Names are
-lowercased and whitespace-collapsed before hashing (Roman-Urdu spelling
-normalisation itself is slice s07's job — here we only normalise case and
-spacing).
+UTC date floored to ``window_days`` blocks since the Unix epoch. Names
+are canonicalised through s07's ``normalize_entity`` (task 62) before
+hashing, so "Ducky Bhai", "ducky bhai official" and "ducky_bhai" are
+the same entity, and a direct reply from handle "creator_beta"
+reopens a feud registered under display entity "Creator Beta".
 
 Muting rules:
   - ``register_outcome(fingerprint, outcome)`` records a human/system
@@ -31,22 +32,25 @@ Persistence is an append-only event log via ``core.store.JsonlStore``;
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field
 
 from mittified_monitor.core.models import AssetPacket, utcnow
 from mittified_monitor.core.store import JsonlStore
+
+# Cross-slice import (same pattern as s03_graph/entities.py): the
+# canonical entity form lives in s07; feuds consume it, never redefine it.
+from s07_gates.normalize import normalize_entity
 
 from .evidence import classify_packet_evidence
 
 STORE_NAME = "feud_registry"
 
 MUTING_OUTCOMES = {"rejected", "covered"}
-_WS_RE = re.compile(r"\s+")
 
 
 def _normalize_name(name: str) -> str:
-    return _WS_RE.sub(" ", (name or "").strip().lower())
+    """Feud-boundary name form: the shared s07 canonical entity key."""
+    return normalize_entity(name or "")
 
 
 def feud_fingerprint(

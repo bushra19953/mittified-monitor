@@ -296,3 +296,44 @@ def test_context_from_packets_no_receipt_when_only_comments():
     c = context_from_packets([comment])
     assert not c.has_primary_receipt
     assert c.receipt_kinds == []
+
+
+def test_context_from_packets_podcast_with_url_is_audio_receipt():
+    episode = pkt(
+        "p1",
+        "fictional podcast episode",
+        ["CreatorAlpha"],
+        kind="podcast",
+        platform="podcasts",
+    )
+    c = context_from_packets([episode])
+    assert c.has_primary_receipt
+    assert c.receipt_kinds == ["audio"]
+    assert quarantine_gate(c).passed
+
+
+def test_context_from_packets_reel_with_url_is_video_receipt():
+    reel = pkt(
+        "p1",
+        "fictional short reel",
+        ["CreatorAlpha"],
+        kind="reel",
+        platform="facebook",
+    )
+    c = context_from_packets([reel])
+    assert c.has_primary_receipt
+    assert c.receipt_kinds == ["video"]
+    assert quarantine_gate(c).passed
+
+
+def test_context_from_packets_podcast_and_reel_without_url_no_receipt():
+    import dataclasses
+
+    for kind in ("podcast", "reel"):
+        packet = dataclasses.replace(pkt("p1", "url-less item", ["CreatorAlpha"], kind=kind), source_url="")
+        c = context_from_packets([packet])
+        assert not c.has_primary_receipt
+        assert c.receipt_kinds == []
+        v = quarantine_gate(c)
+        assert not v.passed
+        assert v.blocked_reason == "no_primary_receipt_quarantine"

@@ -51,6 +51,22 @@ Caveats, stated plainly (do not paper over them):
   returned 200) — a per-subreddit failure must never fail the whole
   sweep, so this adapter contains it and only raises when EVERY
   subreddit fails.
+* The same 422 is a TRANSIENT server-side timeout on the comments
+  endpoint too — proven live 2026-12-06 (defect B): comments for
+  posts 1ydw8js and 1ydzdz0 both 422d with
+  ``{"data": null, "error": "Timeout. Maybe slow down a bit"}``, yet
+  minutes later the identical requests (bare id, ``t3_``-prefixed id,
+  limit 25) returned HTTP 200 — and a post that had returned 200
+  earlier (1ydulqn) 422d on a re-try in the same session. The 422 is
+  post-independent: it says nothing about the post (not deleted, not
+  a bad id — both defect posts are live with ``num_comments`` 0 and
+  return ``{"data": []}`` on success). ``fetch_comments_for_post``
+  therefore retries a timeout 422 with backoff (2 retries), and
+  ``fetch_comments`` never raises for per-post failures at all — a
+  timed-out post is skipped with its reason recorded in
+  ``last_errors`` and the run continues. The old code discarded the
+  HTTPError body, so the timeout looked like a bad per-post request;
+  the body text is now carried into every error message.
 * Scores / comment counts are frozen at ingest time (live sample: every
   fresh post showed score 1). Treat ``metrics["score"]`` as an ingest
   snapshot, never as live votes.
@@ -123,6 +139,46 @@ _DELETED_BODIES = {"", "[deleted]", "[removed]"}
 
 # Moderation-bot notices, not discussion (SOP task 55 noise pruning).
 _BOT_AUTHORS = {"AutoModerator"}
+
+# Backoff between retries of a server-side timeout 422 on the
+# comments endpoint (defect B, 2026-12-06). The endpoint itself says
+# "slow down a bit": the first retry waits 5s, the second 10s, each
+# on top of the >= 2s host pacing. A retry that still times out is a
+# skip, not a failure of the run (see fetch_comments).
+_COMMENT_TIMEOUT_BACKOFF_S = (5.0, 10.0)
+
+
+def _http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Best-effort server error text from an HTTPError body.
+
+    Arctic Shift reports server-side timeouts as HTTP 422 with a JSON
+    body ``{"data": null, "error": "Timeout. Maybe slow down a bit"}``.
+    ``urllib`` raises HTTPError without that body, so without reading
+    it the failure looks like a bad per-post request — it is not.
+    Returns the server's ``error`` string when present, else the raw
+    body (truncated), else the HTTP reason phrase. Never raises: a
+    missing/unreadable body degrades to the reason phrase.
+    """
+    try:
+        raw = exc.read()
+    except Exception:
+        raw = b""
+    if raw:
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return raw.decode("utf-8", "replace")[:200]
+        if isinstance(payload, dict) and payload.get("error"):
+            return str(payload["error"])[:200]
+    return exc.reason or f"HTTP {exc.code}"
+
+
+def _is_server_timeout(exc: urllib.error.HTTPError, detail: str) -> bool:
+    """True when the error is Arctic Shift's transient server timeout:
+    HTTP 422 whose body says "Timeout..." — retryable, and says
+    nothing about the post itself (defect B)."""
+    return exc.code == 422 and "timeout" in detail.lower()
+
 
 # Bare post id inside a reddit post URL:
 # .../r/<sub>/comments/<post_id>/<slug>/
@@ -346,7 +402,8 @@ class ArcticShiftAdapter:
             raw = self._opener(url)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(
-                f"Arctic Shift HTTP {exc.code} for r/{subreddit}") from exc
+                f"Arctic Shift HTTP {exc.code} for r/{subreddit}: "
+                f"{_http_error_detail(exc)}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 f"Arctic Shift unreachable for r/{subreddit}: {exc}"
@@ -401,13 +458,22 @@ class ArcticShiftAdapter:
     # -- comments -----------------------------------------------------
 
     def fetch_comments_for_post(self, post_id: str, now: str | None = None,
-                                limit: int = 25) -> list[AssetPacket]:
+                                limit: int = 25,
+                                max_retries: int = 2) -> list[AssetPacket]:
         """Newest comments (up to ``limit``) under one real post id.
 
         ``GET /api/comments/search?link_id=<bare id>&sort=desc``.
         A post with no comments returns ``{"data": []}`` — an empty
         list, not an error. Raises RuntimeError on HTTP / JSON /
         archive-error responses, same as ``_fetch_subreddit``.
+
+        A server-side timeout (HTTP 422, body "Timeout. Maybe slow
+        down a bit") is transient and post-independent — the identical
+        request succeeds minutes later (defect B, 2026-12-06) — so it
+        is retried up to ``max_retries`` times with backoff
+        (5s, then 10s, on top of host pacing) before giving up. Any
+        other HTTP error raises immediately, with the server's error
+        text in the message.
         """
         post_id = str(post_id or "").strip()
         if not post_id:
@@ -421,17 +487,36 @@ class ArcticShiftAdapter:
             "limit": max(1, int(limit)),
         })
         url = f"{self.base_url}/api/comments/search?{query}"
-        self._pace()
-        try:
-            raw = self._opener(url)
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(
-                f"Arctic Shift HTTP {exc.code} for comments on "
-                f"{post_id}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(
-                f"Arctic Shift unreachable for comments on {post_id}: "
-                f"{exc}") from exc
+        attempts = 1 + max(0, int(max_retries))
+        raw: bytes | None = None
+        for attempt in range(1, attempts + 1):
+            self._pace()
+            try:
+                raw = self._opener(url)
+                break
+            except urllib.error.HTTPError as exc:
+                detail = _http_error_detail(exc)
+                if (_is_server_timeout(exc, detail)
+                        and attempt < attempts):
+                    backoff = _COMMENT_TIMEOUT_BACKOFF_S[
+                        min(attempt - 1,
+                            len(_COMMENT_TIMEOUT_BACKOFF_S) - 1)]
+                    print(f"ArcticShift comments: {post_id} timed out "
+                          f"(attempt {attempt}/{attempts}); retrying "
+                          f"in {backoff:g}s: {detail}",
+                          file=sys.stderr)
+                    self._sleep(backoff)
+                    continue
+                suffix = (f" (after {attempt} attempts)"
+                          if attempt > 1 else "")
+                raise RuntimeError(
+                    f"Arctic Shift HTTP {exc.code} for comments on "
+                    f"{post_id}: {detail}{suffix}") from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"Arctic Shift unreachable for comments on {post_id}: "
+                    f"{exc}") from exc
+        assert raw is not None  # opener either returns bytes or raises
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
@@ -449,12 +534,18 @@ class ArcticShiftAdapter:
         ) if p is not None]
 
     def fetch_comments(self, post_ids, now: str | None = None,
-                       limit_per_post: int = 25) -> list[AssetPacket]:
+                       limit_per_post: int = 25,
+                       max_retries: int = 2) -> list[AssetPacket]:
         """Comments for many posts. A single post failing (timeout /
         HTTP error) is contained like ``fetch``: its error is recorded
-        and the rest still run. Raises only when EVERY post fails, so
-        the caller records the run as failed instead of silently
-        reporting zero packets. An empty ``post_ids`` returns []."""
+        in ``last_errors`` and printed to stderr, and the rest still
+        run. Comments are enrichment, not the sweep itself, so this
+        NEVER raises for per-post failures — not even when every post
+        fails (defect B: a transient 422 storm across all posts must
+        not abort the run). An empty result with errors recorded is a
+        reportable outcome, never a silent one: callers check
+        ``last_errors`` / the collect report's ``errors``. An empty
+        ``post_ids`` returns []."""
         now = now or utcnow()
         packets: list[AssetPacket] = []
         errors: list[str] = []
@@ -462,16 +553,14 @@ class ArcticShiftAdapter:
         for post_id in post_ids:
             try:
                 found = self.fetch_comments_for_post(
-                    post_id, now=now, limit=limit_per_post)
+                    post_id, now=now, limit=limit_per_post,
+                    max_retries=max_retries)
             except (RuntimeError, ValueError) as exc:
                 errors.append(str(exc))
                 print(f"ArcticShift comments: {post_id} failed: {exc}",
                       file=sys.stderr)
                 continue
             packets.extend(found)
-        if not packets and errors:
-            raise RuntimeError("Arctic Shift comments: all posts failed: "
-                               + "; ".join(errors))
         return packets
 
 
@@ -484,8 +573,11 @@ def collect_comments_for_packets(packets_path: str, out_path: str,
     comment packets to ``out_path`` as JSONL via the core store.
 
     Returns a run report: ``{"post_ids": [...], "posts_tried": n,
-    "comment_packets": n, "per_post": {post_id: count},
-    "errors": [...]}``. The input file is only read, never written.
+    "posts_failed": n, "comment_packets": n, "per_post": {post_id: count},
+    "errors": [...]}``. A post whose comments call fails (e.g. a
+    server-side timeout 422 after retries) is skipped with its reason
+    in ``errors`` — the report is still returned, never raised. The
+    input file is only read, never written.
     """
     adapter = adapter or ArcticShiftAdapter()
     rows: list[dict] = []
@@ -514,6 +606,7 @@ def collect_comments_for_packets(packets_path: str, out_path: str,
     return {
         "post_ids": post_ids,
         "posts_tried": len(post_ids),
+        "posts_failed": len(adapter.last_errors),
         "comment_packets": len(packets),
         "per_post": per_post,
         "errors": list(adapter.last_errors),

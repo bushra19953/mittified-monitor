@@ -10,12 +10,12 @@ Mittified Monitor Windows app. Pure Python, no network, no paid APIs.
 | 71 | `scoring.py` | SNR = verifiable primary receipts ÷ speculative rumor volume; writes `Lead.score` / `Lead.signal_to_noise` |
 | 72 | `phases.py` | Forward-only phase detection: claim → response → counter-receipt → institutional; stamps `Cluster.phase` |
 | 73 | `hysteresis.py` | Alert trigger/clear thresholds (high bar to fire, lower bar to clear); persistable state |
-| 74 | `scoring.py` | Isolated single-source TikTok noise ×0.5 unless another platform corroborates |
+| 74 | `scoring.py` | Isolated single-source TikTok noise ×0.5 unless another platform corroborates with real evidence (a rumor repost on a second platform does NOT lift the penalty; a TikTok packet self-marking evidence=corroboration does not either) |
 | 75 | `scoring.py` | Two-sided friction + curiosity-gap bonus; recycled PR stunt with zero new receipts ×0.4 |
-| 76 | `feuds.py` | Feud fingerprint (entity pair + 7-day window); muted until genuinely new proof or a direct reply |
+| 76 | `feuds.py` | Feud fingerprint (entity pair + 7-day window); names canonicalised through s07 `normalize_entity`, so handle/display variants are one feud and a handle-style reply reopens a display-style feud; muted until genuinely new proof or a direct reply |
 | 77 | `launch_card.py` | Validated core `LaunchCard`: 1 hook line, ≤3 timestamped <5s exhibits, gap angle, verbatim text |
 | 78 | `gemini_batch.py` | ≤5-item Gemini Web batch export (JSON + paste-ready Markdown); human-side only, zero OCR, zero APIs |
-| 79 | `clip_prep.py` | Clutter/silence stripping; ffmpeg trim when installed, else exact command file; original never touched (sha256 checked) |
+| 79 | `clip_prep.py` | Silence auto-detected with ffmpeg `silencedetect` (`auto_plan_trim` feeds detection into the trim); clutter labels still human/Gemini input; ffmpeg trim when installed, else exact command file; original never touched (sha256 checked) |
 | 80 | `evidence.py` | Explicit `[MISSING_EVIDENCE]` flags on the lead; nothing is ever guessed |
 | — | `scoring.py:run_scoring_stage` | **Stage 4 runner**: scores every non-quarantined lead from `leads.jsonl`/`packets.jsonl` (+ `clusters.jsonl` linkage, entity-overlap fallback), appends scored rows, exports ≤5-item Gemini Web batches for leads needing human reading under `<base>/gemini_batches/` |
 
@@ -74,6 +74,14 @@ network, no real platform calls, no real personal data.
   evidence; a news post that merely repeats the TikTok claim without
   independent reporting would over-credit. Distinguishing that is a
   Gemini Web judgement, flagged here as a known limit.
+- Task 79's silence detection is automatic (ffmpeg `silencedetect` via
+  `auto_plan_trim`); CLUTTER detection is not — end-cards, overlays and
+  dead intros are still labelled by a human or Gemini Web and passed to
+  `plan_trim` as `ClipSegment`s. The detector finds silence, not clutter.
+- Task 62 (s07) now transliterates Urdu-script and Devanagari tokens to
+  Roman before the variant fold (word map for the known vocabulary +
+  character maps as fallback); the char maps are approximate for words
+  outside the known vocabulary — see `normalize.py`.
 - Early-trend layer (2026-12-06): `score_story(..., early=EarlySignals)`
   adds capped correlation / velocity / phase bonuses and muted-feud ×0.25
   + credibility-ledger multipliers; without `early` the score is

@@ -70,7 +70,9 @@ def test_reddit_historical_rss_item_shape_parses():
         "https://www.reddit.com/r/example/comments/abc123/"
         "example_post_about_a_creator/")
     assert first.creator_handle == "fixture_user_one"
-    assert first.metrics["published"] == "Sun, 06 Dec 2026 01:00:00 +0000"
+    # FIX 5: RFC-2822 <pubDate> is normalized to ISO-8601 UTC at ingest.
+    assert first.metrics["published"] == "2026-12-06T01:00:00+00:00"
+    assert first.metrics["published_iso"] == "2026-12-06T01:00:00+00:00"
     assert first.metrics["feed_url"] == \
         "https://www.reddit.com/r/example/.rss"
     assert second.creator_handle == ""  # author field absent, not fatal

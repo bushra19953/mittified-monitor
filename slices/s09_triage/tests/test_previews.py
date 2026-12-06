@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import time
 
+import pytest
+
 from s09_triage import cards as cards_mod
 from s09_triage import previews as prev_mod
 from s09_triage import queue as queue_mod
@@ -101,3 +103,54 @@ def test_preloader_never_blocks_on_slow_builds(data_dir):
         assert time.monotonic() - started < 2.0
     finally:
         preloader.stop()
+
+
+# --- Task 88 filmstrip (ffmpeg frame-strip, inline clip viewing) ---------
+
+def _make_clip(tmp_path, name="clip.mp4", seconds=6):
+    """A real 6s test-pattern clip, via the system ffmpeg."""
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not on PATH (filmstrip needs it)")
+    out = str(tmp_path / name)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+         f"testsrc=duration={seconds}:size=320x180:rate=10",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", out],
+        check=True, timeout=60)
+    return out
+
+
+def test_clip_duration_seconds(tmp_path):
+    clip = _make_clip(tmp_path)
+    assert prev_mod.clip_duration_seconds(clip) == pytest.approx(6.0, abs=0.6)
+    assert prev_mod.clip_duration_seconds(str(tmp_path / "nope.mp4")) is None
+
+
+def test_filmstrip_extracts_frames_with_timestamps(tmp_path):
+    clip = _make_clip(tmp_path)
+    frames = prev_mod.extract_filmstrip(clip, out_dir=str(tmp_path / "strip"))
+    assert len(frames) == prev_mod.FILMSTRIP_FRAMES == 6
+    stamps = [f["timestamp_seconds"] for f in frames]
+    assert stamps == sorted(stamps)
+    assert stamps[0] > 0 and stamps[-1] < 6.0
+    for i, frame in enumerate(frames):
+        assert frame["index"] == i and frame["total"] == 6
+        assert os.path.isfile(frame["frame_path"])
+        assert os.path.getsize(frame["frame_path"]) > 0
+        assert frame["frame_path"].endswith(".png")
+    assert prev_mod.filmstrip_label(frames[0]).startswith("Frame 1/6 · 0:")
+    # Second call reuses the cached frames (same paths, no re-decode).
+    again = prev_mod.extract_filmstrip(clip, out_dir=str(tmp_path / "strip"))
+    assert [f["frame_path"] for f in again] == [f["frame_path"] for f in frames]
+
+
+def test_filmstrip_empty_when_clip_missing_or_ffmpeg_missing(tmp_path):
+    assert prev_mod.extract_filmstrip(str(tmp_path / "nope.mp4")) == []
+    fake = tmp_path / "fake.mp4"
+    fake.write_bytes(b"not a video")
+    assert prev_mod.extract_filmstrip(str(fake)) == []

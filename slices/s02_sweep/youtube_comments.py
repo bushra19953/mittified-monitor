@@ -56,6 +56,23 @@ from datetime import datetime, timezone
 
 from mittified_monitor.core.models import AssetPacket, utcnow
 
+# DEFECT A (2026-12-06), same treatment as tiktok.py: the sandbox
+# egress MITMs TLS with a rotating Hatch CA carried in the platform
+# bundle (SSL_CERT_FILE), which yt-dlp's Requests handler ignores —
+# it trusts certifi ONLY. This adapter therefore passes yt-dlp's
+# ``no-certifi`` compat option whenever an env CA bundle is present
+# (see ``_ytdlp_extra_opts`` in tiktok.py), switching yt-dlp to the
+# system default certs. Verification stays fully ON; no
+# ``nocheckcertificate`` anywhere, ever. On Windows, where no env
+# bundle exists, the option is not passed and nothing changes.
+# Dual import context: under `python -m mittified_monitor` the
+# slices/ dir is on sys.path (package form works); slice tests run
+# with the slice dir itself on sys.path (bare form works).
+try:
+    from s02_sweep.tiktok import _ytdlp_extra_opts
+except ImportError:  # noqa: E402
+    from tiktok import _ytdlp_extra_opts  # noqa: E402
+
 # SOP task 78: mine the FIRST 50 comments (newest first).
 DEFAULT_MAX_COMMENTS_PER_VIDEO = 50
 # The live store holds 30 YouTube videos; one poll covers all of them.
@@ -307,6 +324,9 @@ class YoutubeCommentsAdapter:
                 },
             },
         }
+        # DEFECT A: no-certifi when an env CA bundle is present, so
+        # yt-dlp trusts the platform bundle (see import note above).
+        opts.update(_ytdlp_extra_opts())
         url = f"https://www.youtube.com/watch?v={video_id}"
         self._pace()
         try:

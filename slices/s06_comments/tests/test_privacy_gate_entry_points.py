@@ -185,6 +185,21 @@ def test_classify_topic_public_text_still_classifies():
     assert m is not None and m.topic == "cricket_psl"
 
 
+def test_classify_topic_whatsapp_platform_refused():
+    with pytest.raises(PrivacyViolation) as exc:
+        classify_topic("psl match fixing scandal exposed", engagement=60,
+                       platform="whatsapp")
+    assert exc.value.blocked_reason == "NOT_PUBLIC_PLATFORM"
+
+
+def test_is_public_controversy_whatsapp_url_refused():
+    with pytest.raises(PrivacyViolation) as exc:
+        is_public_controversy("psl match fixing scandal exposed",
+                              engagement=60,
+                              source_url="https://wa.me/921234567890")
+    assert exc.value.blocked_reason == "PRIVATE_URL"
+
+
 def test_classify_topic_default_provenance_is_public():
     # Existing callers pass no provenance; defaults must keep working.
     m = classify_topic("fir registered, police investigation into the protest")

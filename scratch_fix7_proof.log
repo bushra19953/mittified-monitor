@@ -1,0 +1,165 @@
+== gates stage ==
+{
+  "clusters": 906,
+  "admitted": 86,
+  "quarantined": 820,
+  "blocked_reasons": {
+    "isolated_single_clip_no_spillover": 820
+  },
+  "leads_written": 906,
+  "gated_stories_written": 906,
+  "clusters_written": 906,
+  "duplicates_collapsed": 58,
+  "clusters_merged": 32,
+  "rebuilt": false
+}
+== scoring stage (tier 2: gated_stories fallback) ==
+{
+  "leads_scored": 86,
+  "leads_skipped_quarantined": 820,
+  "avg_score": 2.378,
+  "gemini_batch_items": 86,
+  "needs_human_reading": 86,
+  "leads_with_no_packets": 0,
+  "gemini_batches": 18,
+  "gemini_batch_files": [
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-001.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-001.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-002.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-002.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-003.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-003.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-004.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-004.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-005.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-005.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-006.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-006.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-007.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-007.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-008.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-008.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-009.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-009.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-010.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-010.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-011.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-011.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-012.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-012.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-013.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-013.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-014.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-014.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-015.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-015.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-016.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-016.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-017.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-017.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-018.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-018.md"
+  ],
+  "bookmark_items": 0,
+  "bookmark_batches": 0,
+  "bookmark_batch_files": [],
+  "bookmarks_skipped_no_url": 0
+}
+--- AFTER SCORING (tier 2) ---
+total leads (latest rows): 906
+admitted leads: 86
+admitted leads resolving to non-empty packet lists: 86/86
+gemini no_packets_attached items: 0 in 0 batch file(s)
+FWICE lead: lead-cluster-117
+  title: FWICE flags 70 Pakistani shows on YouTube, challenges safe harbour amid Netflix row - Adgully
+  packets attached: 8
+  platforms: ['news']
+  kinds: ['post']
+  stage score: 8.0 | snr: 8.0 | missing_evidence: ['[MISSING_EVIDENCE] primary_video', '[MISSING_EVIDENCE] screenshot']
+  evidence counts: {'primary': 0, 'corroboration': 8, 'rumor': 0, 'ignored': 0, 'receipts': 8}
+  per-packet classes: [('rss-2267987838', 'corroboration'), ('rss-7879275135', 'corroboration'), ('rss-2026104306', 'corroboration'), ('rss-7254392386', 'corroboration'), ('rss-9082285640', 'corroboration'), ('rss-2496407686', 'corroboration'), ('rss-9758511085', 'corroboration'), ('rss-1370745870', 'corroboration')]
+  score_story breakdown (stage inputs): receipts=8 rumors=0 snr=8.0 tiktok_penalty=False friction_bonus=0.0 pr_stunt=False correlation=0.0 velocity=0.0 phase=0.0 feud=False credibility=1.0 final=8.0
+  with derived early signals (NOT applied by the stage): surface_count=1 phase=institutional correlation=0.0 phase_bonus=0.5 final=8.5
+== gates stage (tier-1 rerun) ==
+{
+  "clusters": 906,
+  "admitted": 86,
+  "quarantined": 820,
+  "blocked_reasons": {
+    "isolated_single_clip_no_spillover": 820
+  },
+  "leads_written": 906,
+  "gated_stories_written": 0,
+  "clusters_written": 0,
+  "duplicates_collapsed": 58,
+  "clusters_merged": 32,
+  "rebuilt": false
+}
+== scoring stage (tier 1: clusters.jsonl) ==
+{
+  "leads_scored": 86,
+  "leads_skipped_quarantined": 820,
+  "avg_score": 2.378,
+  "gemini_batch_items": 86,
+  "needs_human_reading": 86,
+  "leads_with_no_packets": 0,
+  "gemini_batches": 18,
+  "gemini_batch_files": [
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-001.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-001.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-002.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-002.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-003.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-003.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-004.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-004.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-005.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-005.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-006.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-006.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-007.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-007.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-008.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-008.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-009.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-009.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-010.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-010.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-011.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-011.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-012.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-012.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-013.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-013.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-014.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-014.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-015.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-015.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-016.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-016.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-017.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-017.md",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-018.json",
+    "/home/hatch/workspace/mittified_monitor/scratch_fix7/gemini_batches/gemini-transcription-018.md"
+  ],
+  "bookmark_items": 0,
+  "bookmark_batches": 0,
+  "bookmark_batch_files": [],
+  "bookmarks_skipped_no_url": 0
+}
+--- AFTER SCORING (tier 1) ---
+total leads (latest rows): 906
+admitted leads: 86
+admitted leads resolving to non-empty packet lists: 86/86
+gemini no_packets_attached items: 0 in 0 batch file(s)
+FWICE lead: lead-cluster-117
+  title: FWICE flags 70 Pakistani shows on YouTube, challenges safe harbour amid Netflix row - Adgully
+  packets attached: 8
+  platforms: ['news']
+  kinds: ['post']
+  stage score: 8.0 | snr: 8.0 | missing_evidence: ['[MISSING_EVIDENCE] primary_video', '[MISSING_EVIDENCE] screenshot']
+  evidence counts: {'primary': 0, 'corroboration': 8, 'rumor': 0, 'ignored': 0, 'receipts': 8}
+  per-packet classes: [('rss-2267987838', 'corroboration'), ('rss-7879275135', 'corroboration'), ('rss-2026104306', 'corroboration'), ('rss-7254392386', 'corroboration'), ('rss-9082285640', 'corroboration'), ('rss-2496407686', 'corroboration'), ('rss-9758511085', 'corroboration'), ('rss-1370745870', 'corroboration')]
+  score_story breakdown (stage inputs): receipts=8 rumors=0 snr=8.0 tiktok_penalty=False friction_bonus=0.0 pr_stunt=False correlation=0.0 velocity=0.0 phase=0.0 feud=False credibility=1.0 final=8.0
+  with derived early signals (NOT applied by the stage): surface_count=1 phase=institutional correlation=0.0 phase_bonus=0.5 final=8.5
+FWICE score tier2=8.0 tier1=8.0 match=True

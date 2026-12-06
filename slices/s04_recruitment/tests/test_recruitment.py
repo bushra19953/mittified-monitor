@@ -128,3 +128,51 @@ def test_collision_unknown_small_creator_recruited():
     cand = detect_collision(event, [big])
     assert cand is not None
     assert cand.subscribers == 0
+
+
+# --- task 33: collision signal off a packet -----------------------------------
+
+def test_collision_event_from_callout_text():
+    from recruitment.recruitment import collision_event_from_packet
+
+    packet = {
+        "creator_handle": "small_fixture",
+        "platform": "youtube",
+        "source_url": "https://example.invalid/v1",
+        "captured_at": "2026-12-06T08:00:00+00:00",
+        "text": "CALLOUT: @big_fixture you cannot hide this",
+        "metrics": {},
+    }
+    event = collision_event_from_packet(packet)
+    assert event is not None
+    assert event.small_handle == "small_fixture"
+    assert event.big_handle == "@big_fixture"
+    assert event.kind == "callout"
+
+
+def test_collision_event_from_structured_metrics():
+    from recruitment.recruitment import collision_event_from_packet
+
+    packet = {
+        "creator_handle": "small_fixture",
+        "platform": "x",
+        "source_url": "https://example.invalid/v1",
+        "captured_at": "2026-12-06T08:00:00+00:00",
+        "text": "New clip",
+        "metrics": {"collision": {
+            "small_handle": "small_fixture",
+            "big_handle": "big_fixture", "kind": "legal_notice"}},
+    }
+    event = collision_event_from_packet(packet)
+    assert event is not None and event.kind == "legal_notice"
+    assert event.big_handle == "big_fixture"
+
+
+def test_collision_event_ignores_plain_posts():
+    from recruitment.recruitment import collision_event_from_packet
+
+    packet = {"creator_handle": "plain_fixture", "platform": "youtube",
+              "source_url": "https://example.invalid/v1",
+              "captured_at": "2026-12-06T08:00:00+00:00",
+              "text": "Great chat with @big_fixture today", "metrics": {}}
+    assert collision_event_from_packet(packet) is None

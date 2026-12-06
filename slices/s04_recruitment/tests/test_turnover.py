@@ -1,5 +1,12 @@
 """Tests for task 31 — discovery health by entity turnover."""
 
+import os
+import sys
+
+# publish_widened_terms uses the s02 config file API at runtime;
+# the slices dir must be importable (same as the s03 conftest).
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
 import pytest
 from fixtures import daily_sets
 
@@ -118,3 +125,34 @@ def test_assess_health_accepts_ordered_list_daily_windows():
 def test_jaccard_turnover_accepts_lists():
     assert jaccard_turnover(["a", "b"], ["b", "c"]) == pytest.approx(2 / 3)
     assert turnover_over_window([["a", "b"], ["b", "c"]]) == pytest.approx(2 / 3)
+
+
+# --- task 31: widened terms reach the sweep's search terms --------------------
+
+def test_publish_widened_terms_writes_search_section(tmp_path):
+    from s02_sweep.config import load_config
+    from recruitment.turnover import publish_widened_terms
+
+    cfg_path = str(tmp_path / "config.ini")
+    merged = publish_widened_terms(cfg_path, ["diss track", "fir"])
+    assert merged == ["diss track", "fir"]
+    cfg = load_config(cfg_path)
+    assert cfg.get("search", "terms") == "diss track, fir"
+    # A second publish keeps operator terms first and dedupes.
+    merged = publish_widened_terms(cfg_path, ["FIR", "rap battle"])
+    assert merged == ["diss track", "fir", "rap battle"]
+    assert load_config(cfg_path).get("search", "terms") == (
+        "diss track, fir, rap battle")
+
+
+def test_publish_keeps_existing_operator_terms(tmp_path):
+    from s02_sweep.config import load_config, save_config
+    from recruitment.turnover import publish_widened_terms
+
+    cfg_path = str(tmp_path / "config.ini")
+    cfg = load_config(cfg_path)
+    cfg.add_section("search")
+    cfg.set("search", "terms", "drama, feud")
+    save_config(cfg, cfg_path)
+    merged = publish_widened_terms(cfg_path, ["diss track"])
+    assert merged == ["drama", "feud", "diss track"]

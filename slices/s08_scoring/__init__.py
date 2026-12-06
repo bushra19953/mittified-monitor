@@ -14,7 +14,15 @@ from .hysteresis import AlertHysteresis
 from .launch_card import build_launch_card, pick_exhibits
 from .phases import apply_to_cluster, current_phase, detect_phases
 from .scoring import FrictionSignals, apply_to_lead, run_scoring_stage, score_story
-from .clip_prep import apply_plan, plan_trim, strip_clutter
+from .clip_prep import (
+    apply_plan,
+    auto_plan_trim,
+    detect_silence,
+    plan_trim,
+    probe_duration,
+    segments_from_silence,
+    strip_clutter,
+)
 
 __all__ = [
     "AlertHysteresis",
@@ -23,22 +31,26 @@ __all__ = [
     "apply_plan",
     "apply_to_cluster",
     "apply_to_lead",
+    "auto_plan_trim",
     "bookmark_item",
     "build_batches",
     "build_launch_card",
     "comment_gap_item",
     "current_phase",
     "detect_phases",
+    "detect_silence",
     "feud_fingerprint",
     "flag_missing_evidence",
     "missing_receipt_types",
     "open_bookmarks",
     "pick_exhibits",
     "plan_trim",
+    "probe_duration",
     "record_gemini_finding",
     "resolve_bookmark",
     "run_scoring_stage",
     "score_story",
+    "segments_from_silence",
     "strip_clutter",
     "transcript_item",
     "write_batch",

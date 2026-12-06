@@ -28,9 +28,11 @@ Entry points (all enforce `run_all_gates`):
   - admit_cluster(cluster, packets, ctx) -> GateVerdict (cluster-level)
   - greenlit_feed(leads, contexts) -> list[Lead] (only passed leads)
   - run_gates_stage(base)        -> dict (Stage 3 pipeline: cluster the
-    packets in packets.jsonl, gate every cluster, write one Lead per
-    cluster to leads.jsonl + one audit row per cluster to
-    gated_stories.jsonl; idempotent on re-run)
+    packets in packets.jsonl, collapse task-63 duplicates store-wide,
+    gate every cluster, write one Lead per cluster to leads.jsonl + one
+    audit row per cluster to gated_stories.jsonl + one row per cluster
+    to clusters.jsonl (the lead -> packet join for scoring); idempotent
+    on re-run, or a full rebuild with rebuild=True)
 
 The Gemini Web gap findings (task 65) are HUMAN-side input: the <= 5-item
 batch export (task 78, owned by the scoring slice) is read by a human in
@@ -40,6 +42,7 @@ calls any AI API.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from mittified_monitor.core.models import (
@@ -52,7 +55,23 @@ from mittified_monitor.core.models import (
 )
 from mittified_monitor.core.store import JsonlStore
 
-from .clustering import apply_receipt_stamp, cluster_packets
+from .clustering import (
+    DEFAULT_OVERLAP_THRESHOLD,
+    STOPWORDS,
+    DedupeResult,
+    apply_receipt_stamp,
+    cluster_packets,
+)
+from .normalize import normalize_tokens
+
+# Fix 3: link comments to their parent video/post BEFORE clustering, so a
+# comment inherits its parent's cluster instead of being gated standalone.
+# Cross-slice import: slices/ is on sys.path in __main__.py and in the
+# s07 test conftest.
+from s06_comments.comment_parent_link import (
+    attach_comments_to_parents,
+    merge_linked_comments_into_parent_clusters,
+)
 
 # ---------------------------------------------------------------------------
 # Verdicts and inputs
@@ -60,7 +79,7 @@ from .clustering import apply_receipt_stamp, cluster_packets
 
 HIGH_STAKES_CLAIMS = {"arrest", "boycott", "breakup"}
 CORROBORATION_KINDS = {"witness", "news", "fir", "third_party_receipt"}
-PRIMARY_RECEIPT_KINDS = {"video", "screenshot", "news_report"}
+PRIMARY_RECEIPT_KINDS = {"video", "screenshot", "news_report", "audio"}
 SPILLOVER_SIGNALS = {
     "deleted_upload",
     "sponsor_action",
@@ -117,7 +136,7 @@ class GateContext:
 # ---------------------------------------------------------------------------
 
 def quarantine_gate(ctx: GateContext) -> GateVerdict:
-    """Task 70: quarantine rumors with no primary video/screenshot/news."""
+    """Task 70: quarantine rumors with no primary video/screenshot/news/audio."""
     if ctx.has_primary_receipt:
         return GateVerdict(gate="quarantine_gate", passed=True)
     return GateVerdict(
@@ -218,7 +237,7 @@ GATES = (quarantine_gate, khabri_gap_gate, corroboration_gate, single_clip_gate)
 
 GATE_INVENTORY: dict[str, dict] = {
     "quarantine_gate": {
-        "blocks": "rumor with no primary video / screenshot / news report",
+        "blocks": "rumor with no primary video / screenshot / news report / audio",
         "reads": ["has_primary_receipt", "receipt_kinds"],
         "entry_points": ["admit_lead", "admit_cluster", "greenlit_feed"],
     },
@@ -288,9 +307,10 @@ def context_from_packets(
 
     Derivable from packets: packet/platform counts, multi-creator spillover
     (>= 2 distinct handles), deleted-upload spillover (metrics flag), and
-    primary-receipt presence (a post/clip with a URL counts as video, a
-    news-platform packet as a news report, metrics.has_screenshot as a
-    screenshot). Sponsor / legal spillover and claim details cannot be
+    primary-receipt presence (a post/clip/reel with a URL counts as video,
+    a podcast with a URL counts as audio, a news-platform packet as a news
+    report, metrics.has_screenshot as a screenshot). A podcast/reel
+    WITHOUT a URL grants no receipt. Sponsor / legal spillover and claim details cannot be
     derived from packets — they arrive from the Gemini Web batch or human
     input and must be passed explicitly; when absent they are treated as
     not present, never guessed.
@@ -308,8 +328,10 @@ def context_from_packets(
             receipt_kinds.append("screenshot")
         elif p.platform == "news":
             receipt_kinds.append("news_report")
-        elif p.kind in ("post", "clip") and p.source_url:
+        elif p.kind in ("post", "clip", "reel") and p.source_url:
             receipt_kinds.append("video")
+        elif p.kind == "podcast" and p.source_url:
+            receipt_kinds.append("audio")
     return GateContext(
         khabri_published=khabri_published,
         gap=gap,
@@ -378,6 +400,134 @@ def greenlit_feed(leads: list[Lead], contexts: dict[str, GateContext]) -> list[L
 
 
 # ---------------------------------------------------------------------------
+# FIX 6 (task 63, store-wide dedupe) — helpers for run_gates_stage.
+# ---------------------------------------------------------------------------
+
+def _collapse_duplicates_memoized(
+    packets: list[AssetPacket],
+    overlap_threshold: float = DEFAULT_OVERLAP_THRESHOLD,
+) -> DedupeResult:
+    """Store-wide task-63 dedupe with the identical greedy rule as
+    clustering.collapse_duplicates (earliest packet by capture time,
+    packet_id tie-break, is the origin; a later packet overlapping any
+    earlier anchor at or above the threshold is that anchor's duplicate),
+    but with each packet's content tokens computed ONCE instead of once
+    per comparison. collapse_duplicates re-tokenizes both texts on every
+    pair, which measured 6m24s on the 1,601-packet live store; this runs
+    the same store in ~6s with identical results (pinned by
+    test_memoized_dedupe_matches_collapse_duplicates)."""
+    ordered = sorted(packets, key=lambda p: (p.captured_at or "", p.packet_id))
+    if not ordered:
+        return DedupeResult(origin_packet_id="")
+    token_sets = [
+        {t for t in normalize_tokens(p.text) if t not in STOPWORDS}
+        for p in ordered
+    ]
+    result = DedupeResult(origin_packet_id=ordered[0].packet_id)
+    anchors: list[tuple[str, set[str]]] = [(ordered[0].packet_id, token_sets[0])]
+    for pkt, tokens in zip(ordered[1:], token_sets[1:]):
+        dup_of = None
+        for anchor_id, anchor_tokens in anchors:
+            if not tokens or not anchor_tokens:
+                overlap = 0.0
+            else:
+                overlap = len(tokens & anchor_tokens) / len(tokens | anchor_tokens)
+            if overlap >= overlap_threshold:
+                dup_of = anchor_id
+                break
+        if dup_of is not None:
+            result.duplicate_of[pkt.packet_id] = dup_of
+            result.dropped_packet_ids.append(pkt.packet_id)
+        else:
+            anchors.append((pkt.packet_id, tokens))
+    return result
+
+
+def _merge_duplicate_clusters(
+    clusters: list[Cluster],
+    duplicate_of: dict[str, str],
+    packets: list[AssetPacket],
+) -> tuple[list[Cluster], dict[str, dict[str, str]]]:
+    """Fold clusters linked by a task-63 duplicate edge into one cluster.
+
+    A duplicate packet's cluster merges into its origin's cluster, so the
+    merged cluster keeps only origin packets (duplicates dropped) and one
+    lead is written per merged cluster. Returns (merged_clusters,
+    duplicates_by_cluster): duplicates_by_cluster maps each merged
+    cluster_id to {duplicate_packet_id: origin_packet_id} for every
+    duplicate collapsing into it ({} when none), so the audit row records
+    duplicates instead of silently dropping them. Merged clusters keep
+    the smallest cluster_id of the group, the union of entities, the
+    earliest first_seen_at, and packet_ids in input-packet order.
+    Clusters with no duplicate edge pass through unchanged. A duplicate
+    whose origin is in no cluster is kept, never silently dropped: only
+    duplicates with a clustered origin are folded away.
+    """
+    cluster_of: dict[str, int] = {}
+    for idx, cluster in enumerate(clusters):
+        for pid in cluster.packet_ids:
+            cluster_of[pid] = idx
+    parent = list(range(len(clusters)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for dup, origin in duplicate_of.items():
+        a = cluster_of.get(dup)
+        b = cluster_of.get(origin)
+        if a is not None and b is not None and a != b:
+            union(a, b)
+
+    dropped = {
+        dup for dup, origin in duplicate_of.items() if origin in cluster_of
+    }
+    order = {p.packet_id: i for i, p in enumerate(packets)}
+    groups: dict[int, list[int]] = {}
+    for idx in range(len(clusters)):
+        groups.setdefault(find(idx), []).append(idx)
+
+    merged: list[Cluster] = []
+    duplicates_by_cluster: dict[str, dict[str, str]] = {}
+    for members in sorted(groups.values(), key=lambda g: min(g)):
+        member_clusters = [clusters[i] for i in members]
+        cluster_id = min(c.cluster_id for c in member_clusters)
+        packet_ids = sorted(
+            {pid for c in member_clusters for pid in c.packet_ids} - dropped,
+            key=lambda pid: order.get(pid, 1 << 30),
+        )
+        entities = sorted({e for c in member_clusters for e in c.entities})
+        first_seen = min(
+            (c.first_seen_at for c in member_clusters if c.first_seen_at),
+            default="",
+        )
+        merged.append(
+            Cluster(
+                cluster_id=cluster_id,
+                packet_ids=packet_ids,
+                entities=entities,
+                first_seen_at=first_seen,
+            )
+        )
+        group_root = find(members[0])
+        duplicates_by_cluster[cluster_id] = {
+            dup: origin
+            for dup, origin in duplicate_of.items()
+            if dup in dropped
+            and cluster_of.get(origin) is not None
+            and find(cluster_of[origin]) == group_root
+        }
+    return merged, duplicates_by_cluster
+
+
+# ---------------------------------------------------------------------------
 # Stage 3 pipeline entry point
 # ---------------------------------------------------------------------------
 
@@ -394,14 +544,22 @@ def _cluster_title(members: list[AssetPacket], cluster: Cluster) -> str:
     return text or cluster.cluster_id
 
 
-def run_gates_stage(base: str | None = None) -> dict:
+def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     """Stage 3: cluster packets, gate every cluster, write Leads + audit.
 
     Reads AssetPackets from packets.jsonl in ``base`` (defaults to the
-    configured data dir), clusters them with cluster_packets, and runs
-    the gates on EVERY cluster via admit_cluster — there is no path that
-    admits a cluster without the gates, and every refusal names its
-    blocked_reason. Writes:
+    configured data dir), clusters them with cluster_packets, collapses
+    task-63 duplicates store-wide BEFORE leads are written (FIX 6: the
+    earliest packet of each duplicate set is the origin; later overlaps
+    are recorded in the audit row's ``duplicate_of``, never silently
+    dropped; comments are excluded from dedupe — distinct engagement,
+    never re-uploads; a duplicate's cluster folds into its origin's
+    cluster, so one lead is written per merged cluster), and runs the
+    gates on EVERY
+    cluster via admit_cluster — there is no path that admits a cluster
+    without the gates, and every refusal names its blocked_reason.
+    Gates run on the kept origin packets only, so three copies of one
+    clip still count as one clip for the single-clip gate. Writes:
 
       - leads.jsonl: one Lead per cluster. Admitted leads get
         status "new"; refused leads get status "quarantined" with
@@ -409,36 +567,85 @@ def run_gates_stage(base: str | None = None) -> dict:
         packet's text), entities, platforms, earliest receipt stamp
         (apply_receipt_stamp), and created_at.
       - gated_stories.jsonl: one audit row per cluster (cluster_id,
-        packet_ids, per-gate verdicts, the deciding verdict's gate and
-        blocked_reason, lead_id).
+        packet_ids, duplicate_of, dropped_packet_ids, per-gate verdicts,
+        the deciding verdict's gate and blocked_reason, lead_id).
+      - clusters.jsonl: one row per cluster, the lead -> packet join
+        the scoring stage reads (task 71+): {"cluster_id", "lead_id",
+        "packet_ids"}. packet_ids are the kept origin packets — the
+        packets belonging to the lead. Without this file the scoring
+        stage finds no packets for any lead (Lead rows carry no packet
+        list) and everything scores 0.0.
 
     Idempotent: a re-run skips clusters whose lead_id already exists in
     leads.jsonl (and whose cluster_id already exists in
-    gated_stories.jsonl), so no Lead row is ever duplicated. The returned
-    counts describe this run's evaluation; ``leads_written`` counts only
-    rows appended by this run (0 on a clean re-run).
+    gated_stories.jsonl / clusters.jsonl), so no row is ever duplicated.
+    The returned counts describe this run's evaluation; ``leads_written``
+    counts only rows appended by this run (0 on a clean re-run).
+
+    With rebuild=True the stage rebuilds all three output files from
+    the CURRENT store instead of appending: existing leads.jsonl,
+    gated_stories.jsonl and clusters.jsonl are deleted first, then every
+    current cluster is written fresh — stale leads from earlier runs
+    (e.g. singleton leads for packets that have since clustered, or
+    duplicates that have since collapsed) are gone. Default False:
+    rebuilds are a deliberate, operator-approved operation, never a
+    side effect of a routine run.
     """
     packets = [
         from_dict(AssetPacket, row)
         for row in JsonlStore("packets", base).read_all()
     ]
-    clusters = cluster_packets(packets)
+    # Fix 3: link comments to their parent packets first (records
+    # metrics["parent_packet_id"]), then fold each linked comment's
+    # cluster into its parent's cluster — clustering.py is untouched.
+    packets = attach_comments_to_parents(packets)
+    clusters = merge_linked_comments_into_parent_clusters(
+        cluster_packets(packets), packets
+    )
+    # Fix 6: task-63 dedupe across the store, BEFORE leads are written.
+    # Comments are excluded from the dedupe input: two comments with the
+    # same short text are distinct engagement, not re-uploads, and a
+    # comment must never be dropped as a clip's duplicate either.
+    store_dedupe = _collapse_duplicates_memoized(
+        [p for p in packets if p.kind != "comment"]
+    )
+    clusters_before_dedupe = len(clusters)
+    clusters, duplicates_by_cluster = _merge_duplicate_clusters(
+        clusters, store_dedupe.duplicate_of, packets
+    )
     by_id = {p.packet_id: p for p in packets}
 
     lead_store = JsonlStore("leads", base)
     audit_store = JsonlStore("gated_stories", base)
-    existing_lead_ids = {
-        r.get("lead_id") for r in lead_store.read_all() if r.get("lead_id")
-    }
-    existing_audit_ids = {
-        r.get("cluster_id") for r in audit_store.read_all()
-        if r.get("cluster_id")
-    }
+    cluster_store = JsonlStore("clusters", base)
+    if rebuild:
+        # Full rebuild from the CURRENT store: drop all three output
+        # files so stale leads/audit rows/cluster rows from earlier runs
+        # cannot linger.
+        for store in (lead_store, audit_store, cluster_store):
+            if os.path.exists(store.path):
+                os.remove(store.path)
+        existing_lead_ids: set[str] = set()
+        existing_audit_ids: set[str] = set()
+        existing_cluster_ids: set[str] = set()
+    else:
+        existing_lead_ids = {
+            r.get("lead_id") for r in lead_store.read_all() if r.get("lead_id")
+        }
+        existing_audit_ids = {
+            r.get("cluster_id") for r in audit_store.read_all()
+            if r.get("cluster_id")
+        }
+        existing_cluster_ids = {
+            r.get("cluster_id") for r in cluster_store.read_all()
+            if r.get("cluster_id")
+        }
 
     admitted = 0
     quarantined = 0
     leads_written = 0
     audit_written = 0
+    clusters_written = 0
     blocked_reasons: dict[str, int] = {}
 
     for cluster in clusters:
@@ -480,10 +687,13 @@ def run_gates_stage(base: str | None = None) -> dict:
             leads_written += 1
 
         if cluster.cluster_id not in existing_audit_ids:
+            cluster_dups = duplicates_by_cluster.get(cluster.cluster_id, {})
             audit_store.append(
                 {
                     "cluster_id": cluster.cluster_id,
                     "packet_ids": list(cluster.packet_ids),
+                    "duplicate_of": dict(cluster_dups),
+                    "dropped_packet_ids": sorted(cluster_dups),
                     "gate_verdicts": gate_verdicts,
                     "verdict_gate": verdict.gate,
                     "passed": verdict.passed,
@@ -494,6 +704,20 @@ def run_gates_stage(base: str | None = None) -> dict:
             existing_audit_ids.add(cluster.cluster_id)
             audit_written += 1
 
+        if cluster.cluster_id not in existing_cluster_ids:
+            # The lead -> packet join for the scoring stage: exactly
+            # {"cluster_id", "lead_id", "packet_ids"} — the schema the
+            # scoring stage reads, no extra fields.
+            cluster_store.append(
+                {
+                    "cluster_id": cluster.cluster_id,
+                    "lead_id": lead_id,
+                    "packet_ids": list(cluster.packet_ids),
+                }
+            )
+            existing_cluster_ids.add(cluster.cluster_id)
+            clusters_written += 1
+
     return {
         "clusters": len(clusters),
         "admitted": admitted,
@@ -501,4 +725,8 @@ def run_gates_stage(base: str | None = None) -> dict:
         "blocked_reasons": blocked_reasons,
         "leads_written": leads_written,
         "gated_stories_written": audit_written,
+        "clusters_written": clusters_written,
+        "duplicates_collapsed": len(store_dedupe.duplicate_of),
+        "clusters_merged": clusters_before_dedupe - len(clusters),
+        "rebuilt": rebuild,
     }

@@ -1,9 +1,12 @@
 """Tests for clustering.py (SOP tasks 61, 63, 64)."""
 
 from s07_gates.clustering import (
+    _effective_date,
+    _parse_ts,
     apply_receipt_stamp,
     cluster_packets,
     collapse_duplicates,
+    content_tokens,
     earliest_receipt,
     packet_entities,
     transcript_overlap,
@@ -70,10 +73,40 @@ def test_entity_spelling_variants_cluster_together():
 
 
 def test_packet_without_entities_is_singleton():
-    a = pkt("p1", "some random text with no entities", [])
-    b = pkt("p2", "some random text with no entities", [])
+    # FIX 2 supersedes the old entity-first reading of this case: two
+    # entity-less packets with IDENTICAL text on the same day now cluster
+    # via the text fallback (that is the point of the fix). What still
+    # stays split is unrelated text on the same day.
+    a = pkt("p1", "CreatorAlpha solo vlog about hiking trails", [])
+    b = pkt("p2", "CreatorGamma gaming stream about racing cars", [], handle="CreatorGamma")
     clusters = cluster_packets([a, b])
-    assert len(clusters) == 2  # keyword-identical text alone never clusters
+    assert len(clusters) == 2
+
+
+def test_identical_text_without_entities_clusters_via_fallback():
+    a = pkt("p1", "some random text with no entities", [])
+    b = pkt("p2", "some random text with no entities", [], handle="CreatorBeta")
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 1
+    assert set(clusters[0].packet_ids) == {"p1", "p2"}
+
+
+def test_identical_text_far_apart_in_published_time_stays_split():
+    a = pkt(
+        "p1",
+        "some random text with no entities",
+        [],
+        metrics={"published": "2026-12-01T10:00:00+00:00"},
+    )
+    b = pkt(
+        "p2",
+        "some random text with no entities",
+        [],
+        handle="CreatorBeta",
+        metrics={"published": "2026-12-11T10:00:00+00:00"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
 
 
 def test_transcript_overlap():
@@ -157,3 +190,194 @@ def test_packet_entities_from_vocab_fallback():
     p = pkt("p1", "creatoralpha and creatorbeta argue", [])
     ents = packet_entities(p, entity_vocab={"creatoralpha", "creatorbeta"})
     assert ents == {"creatoralpha", "creatorbeta"}
+
+
+# ---- FIX 2: text fallback when entity sets are empty -------------------
+# All fixtures below are fictional: invented outlets, councils, shows and
+# handles. No real personal data, no network.
+
+
+def test_fallback_merges_same_event_news_without_entities():
+    # RFC-2822 published on one, ISO on the other, one day apart.
+    # Overlap 0.533, 8 shared content tokens (measured with the helper).
+    a = pkt(
+        "n1",
+        "Film Council seeks ban on Riverland shows on StreamHub amid drama row",
+        [],
+        platform="news",
+        handle="North Chronicle",
+        metrics={"published": "Thu, 03 Dec 2026 06:41:12 GMT"},
+    )
+    b = pkt(
+        "n2",
+        "Film body flags 70 Riverland shows on StreamHub seeks fresh curbs amid drama row",
+        [],
+        platform="news",
+        handle="River Valley Times",
+        metrics={"published": "2026-12-04T05:18:36+00:00"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 1
+    assert set(clusters[0].packet_ids) == {"n1", "n2"}
+
+
+def test_fallback_gap_over_two_days_stays_split():
+    a = pkt(
+        "n1",
+        "Film Council seeks ban on Riverland shows on StreamHub amid drama row",
+        [],
+        platform="news",
+        handle="North Chronicle",
+        metrics={"published": "2026-12-03T06:41:12+00:00"},
+    )
+    b = pkt(
+        "n2",
+        "Film body flags 70 Riverland shows on StreamHub seeks fresh curbs amid drama row",
+        [],
+        platform="news",
+        handle="River Valley Times",
+        metrics={"published": "2026-12-08T05:18:36+00:00"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_fallback_below_overlap_threshold_stays_split():
+    # 7 shared content tokens but overlap 0.241 < 0.25 (measured): the
+    # threshold, not the token count, is what blocks this pair.
+    a = pkt(
+        "n1",
+        "Riverland shows StreamHub ban debate continues as council meets producers actors writers directors over funding rules today morning",
+        [],
+        platform="news",
+        handle="North Chronicle",
+        metrics={"published": "2026-12-03T06:41:12+00:00"},
+    )
+    b = pkt(
+        "n2",
+        "Riverland shows StreamHub ban hearing opens as judges hear lawyers witnesses experts officials over evidence filings today evening",
+        [],
+        platform="news",
+        handle="River Valley Times",
+        metrics={"published": "2026-12-04T05:18:36+00:00"},
+    )
+    assert transcript_overlap(a.text, b.text) < 0.25
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_fallback_hashtag_soup_never_merges():
+    # Near-identical hashtag-only text: transcript_overlap is 0.667 on
+    # tags alone, but content tokens are empty, so neither fallback rule
+    # may fire — even from the same creator on the same day.
+    a = pkt(
+        "s1",
+        "#northclip #riverland #celebritynews #dramawatch #trending",
+        [],
+        platform="youtube",
+        handle="CreatorAlpha",
+    )
+    b = pkt(
+        "s2",
+        "#northclip #riverland #celebritynews #dramawatch #pakistan",
+        [],
+        platform="youtube",
+        handle="CreatorAlpha",
+    )
+    assert content_tokens(a.text) == set()
+    assert transcript_overlap(a.text, b.text) > 0.25
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_same_creator_rule_merges_clip_and_post_same_day():
+    # One shared distinctive token ("sunset"), overall overlap too low
+    # and too few shared tokens for rule (a) — only the same-creator
+    # rule merges this TikTok clip + Instagram post of the same drop.
+    # TikTok carries published, Instagram carries posted_at.
+    a = pkt(
+        "c1",
+        "Sunset  #creatoralpha",
+        [],
+        platform="tiktok",
+        handle="@CreatorAlpha",
+        metrics={"published": "2026-05-13T06:59:41+00:00"},
+    )
+    b = pkt(
+        "c2",
+        "Sunset   @fourpakistan_",
+        [],
+        platform="instagram",
+        handle="@CreatorAlpha",
+        metrics={"posted_at": "2026-05-13T06:58:55+00:00"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 1
+    assert set(clusters[0].packet_ids) == {"c1", "c2"}
+
+
+def test_same_creator_rule_needs_same_day():
+    a = pkt(
+        "c1",
+        "Sunset  #creatoralpha",
+        [],
+        platform="tiktok",
+        handle="@CreatorAlpha",
+        metrics={"published": "2026-05-13T06:59:41+00:00"},
+    )
+    b = pkt(
+        "c2",
+        "Sunset   @fourpakistan_",
+        [],
+        platform="instagram",
+        handle="@CreatorAlpha",
+        metrics={"posted_at": "2026-05-20T06:58:55+00:00"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_same_creator_rule_excludes_news_outlets():
+    # Same outlet, same published day, shared generic tokens ("youtuber",
+    # "court") — but two different stories. An outlet is not a creator:
+    # the same-creator rule must not fire for news feeds.
+    a = pkt(
+        "d1",
+        "YouTuber CreatorAlpha assaulted by lawyers at City Court",
+        [],
+        platform="news",
+        handle="Daily Chronicle",
+        metrics={"published": "Tue, 30 Dec 2025 08:00:00 GMT"},
+    )
+    b = pkt(
+        "d2",
+        "Court hands double life sentences to YouTuber CreatorBeta for waging war",
+        [],
+        platform="news",
+        handle="Daily Chronicle",
+        metrics={"published": "Tue, 30 Dec 2025 08:00:00 GMT"},
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_parse_ts_handles_rfc2822_and_iso():
+    from datetime import datetime, timezone
+
+    assert _parse_ts("Thu, 03 Dec 2026 06:41:12 GMT") == datetime(
+        2026, 12, 3, 6, 41, 12, tzinfo=timezone.utc
+    )
+    assert _parse_ts("2026-12-03T06:41:12+00:00") == datetime(
+        2026, 12, 3, 6, 41, 12, tzinfo=timezone.utc
+    )
+    assert _parse_ts("not a date") is None
+    assert _parse_ts("") is None
+
+
+def test_effective_date_prefers_published_then_posted_at():
+    p = pkt("e1", "text", [], metrics={"published": "2026-05-13T06:59:41+00:00"})
+    assert _effective_date(p).date().isoformat() == "2026-05-13"
+    p2 = pkt("e2", "text", [], metrics={"posted_at": "2026-05-14T06:58:55+00:00"})
+    assert _effective_date(p2).date().isoformat() == "2026-05-14"
+    p3 = pkt("e3", "text", [], at="2026-12-01T10:00:00+00:00")
+    assert _effective_date(p3).date().isoformat() == "2026-12-01"

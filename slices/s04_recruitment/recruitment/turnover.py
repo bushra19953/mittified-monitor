@@ -98,6 +98,43 @@ def widen_search_terms(
     return out
 
 
+def publish_widened_terms(config_path: str, widened_terms: list[str]) -> list[str]:
+    """Task 31 (application half): write the widened search terms into the
+    sweep's live config file so the next sweep's searches actually use
+    them.
+
+    Uses the s02 config file API (`load_config` / `save_config`) at
+    runtime — the shipped DEFAULTS in config.py are untouched; the
+    `[search]` section is created in the operator's config.ini only.
+    Existing operator terms are kept first, widened terms appended
+    de-duplicated (case-insensitive). Returns the full term list now in
+    the file. Raises RuntimeError when the config API cannot be imported
+    (loud, never a silent no-op).
+    """
+    try:
+        from s02_sweep.config import cfg_list, load_config, save_config
+    except ImportError:
+        try:
+            from config import cfg_list, load_config, save_config
+        except ImportError as exc:
+            raise RuntimeError(
+                "s02_sweep.config API unavailable; cannot publish "
+                "widened search terms") from exc
+    cfg = load_config(config_path)
+    if not cfg.has_section("search"):
+        cfg.add_section("search")
+    current = cfg_list(cfg, "search", "terms")
+    seen = {t.strip().lower() for t in current}
+    merged = list(current)
+    for term in widened_terms:
+        if term.strip().lower() not in seen:
+            seen.add(term.strip().lower())
+            merged.append(term)
+    cfg.set("search", "terms", ", ".join(merged))
+    save_config(cfg, config_path)
+    return merged
+
+
 def assess_discovery_health(
     daily_sets: list,
     base_terms: list[str],

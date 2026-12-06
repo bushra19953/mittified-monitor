@@ -13,6 +13,25 @@ would see them. The jar is strictly read-only:
   test or operator can prove the sweep left it untouched.
 
 There is intentionally no ``save`` / ``set_cookie`` / ``clear`` method.
+
+Cookie-less sweep (task 11, resolved 2026-12-06): no production fetch
+path in this codebase consumes this jar, and that is deliberate, not an
+oversight. Every live adapter is an unauthenticated public fetch — RSS
+(``rss.py``), Facebook public pages (``facebook.py``), FxTwitter
+(``fxtwitter.py``), TikTok via yt-dlp with no cookiefile
+(``tiktok.py``), Instagram via instaloader anonymous
+(``instagram.py``), Reddit Arctic (``reddit_arctic.py``), and the
+comment/story collectors — all plain ``urllib`` / library calls that
+send no ``Cookie`` header and hold no session. There is no Playwright
+session anywhere in s01/s02, so there is no passive sweep that could
+present cookies, and wiring the jar into an RSS fetch would *add* an
+identity to a request that is public by design. The sweep is therefore
+explicitly cookie-less: ``SweepContext.cookie_jars`` stays empty, the
+runner never populates it, and ``tests/test_cookies.py`` proves no
+``Cookie`` header leaves on any fetch path. This jar stays as the
+read-only mechanism for a future Playwright passive-sweep adapter, if
+one is ever built; its read-only guarantees (no write path,
+``verify_unchanged``) are proven by the tests in this slice.
 """
 
 from __future__ import annotations

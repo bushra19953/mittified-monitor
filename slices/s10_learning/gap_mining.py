@@ -18,10 +18,15 @@ GEMINI_BATCH_MAX = 5
 GAP_WINDOW_DAYS = 14
 
 # Comment phrases that signal orphaned demand (English + Roman-Urdu).
+# "song name" is grounded in the recorded Khabri 2.0 comment sample
+# (2026-12-06 store: 5 of 200 YouTube comments on Khabri videos ask
+# for the song name — "song name?", "outro song name?", "last song
+# name?" — an unanswered question the channel never follows up).
 ORPHANED_PHRASES = (
     "part 2", "part two", "where is", "why no video", "please cover",
     "when will", "waiting for", "next video", "kab ayega", "kab aayega",
     "video kab", "please make", "cover this", "miss your videos",
+    "song name",
 )
 
 

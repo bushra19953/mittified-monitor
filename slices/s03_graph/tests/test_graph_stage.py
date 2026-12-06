@@ -117,7 +117,8 @@ def test_stage_empty_store_reports_zeros(tmp_path):
     assert report == {
         "packets_read": 0, "packets_processed": 0, "packets_skipped": 0,
         "nodes": 0, "edges": 0, "active_nodes": 0, "mentions_found": 0,
-        "edges_bumped": 0, "tick": report["tick"],
+        "edges_bumped": 0, "packets_enriched": 0, "entities_found": 0,
+        "tick": report["tick"],
     }
     assert report["tick"]["edges_left"] == 0
 

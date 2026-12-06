@@ -165,6 +165,33 @@ def _write_learning_state(base: str, state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2, sort_keys=True)
 
 
+def mark_decision_applied(base: str, decision_id: str) -> None:
+    """Ledger one decision id as already folded into the weights.
+
+    Used by the live decision path (``s09_triage.decide`` applies the
+    decision immediately, task 93), so a later ``run_learning_stage``
+    pass over the same ``decisions.jsonl`` ledger never compounds the
+    same click twice. Idempotent; corrupt/missing state reads as empty.
+    """
+    if not decision_id:
+        return
+    state = _read_learning_state(base)
+    applied = set(state.get("applied_decision_ids", []))
+    if decision_id in applied:
+        return
+    applied.add(decision_id)
+    state["applied_decision_ids"] = sorted(applied)
+    _write_learning_state(base, state)
+
+
+def is_decision_applied(base: str, decision_id: str) -> bool:
+    """True when ``decision_id`` is already folded into the weights."""
+    if not decision_id:
+        return False
+    return decision_id in set(
+        _read_learning_state(base).get("applied_decision_ids", []))
+
+
 def _latest_leads(base: str) -> dict[str, Lead]:
     """Dedupe lead records by id, last record wins (append-only store)."""
     out: dict[str, Lead] = {}
@@ -197,6 +224,58 @@ def _to_int(value) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _khabri_video_ids(base: str) -> set[str]:
+    """YouTube video ids of the recorded Khabri 2.0 clips (task 96).
+
+    Parsed from each Khabri clip packet's ``source_url`` (``v=<id>``);
+    the packet's own ``packet_id`` is a store id, not the video id.
+    """
+    import re
+
+    ids: set[str] = set()
+    for row in JsonlStore("packets", base=base).read_all():
+        if not isinstance(row, dict):
+            continue
+        metrics = row.get("metrics") or {}
+        feed_url = str(metrics.get("feed_url", ""))
+        handle = str(row.get("creator_handle", "")).strip().lower()
+        if KHABRI_CHANNEL_ID not in feed_url and handle != "khabri 2.0":
+            continue
+        match = re.search(r"[?&]v=([A-Za-z0-9_-]{6,})",
+                          str(row.get("source_url", "")))
+        if match:
+            ids.add(match.group(1))
+    return ids
+
+
+def _khabri_comments(base: str) -> list[dict]:
+    """Recorded comments on Khabri 2.0 videos (task 96).
+
+    YouTube comment packets carry the parent video in
+    ``metrics.video_id`` (written by the youtube_comments collector);
+    only comments whose video is a recorded Khabri clip count — a
+    comment on another creator's video is not Khabri demand.
+    """
+    video_ids = _khabri_video_ids(base)
+    comments = []
+    for row in JsonlStore("packets", base=base).read_all():
+        if not isinstance(row, dict):
+            continue
+        if row.get("platform") != "youtube" or row.get("kind") != "comment":
+            continue
+        metrics = row.get("metrics") or {}
+        if str(metrics.get("video_id", "")) not in video_ids:
+            continue
+        comments.append({
+            "video_id": str(metrics.get("video_id", "")),
+            "comment": str(row.get("text", "")),
+            "author": str(row.get("creator_handle", "")),
+            "published_at": str(metrics.get("published", "")),
+            "like_count": _to_int(metrics.get("like_count", 0)),
+        })
+    return comments
 
 
 def _khabri_gap_videos(base: str) -> list:
@@ -249,7 +328,8 @@ def run_learning_stage(base: str | None = None) -> dict:
     # Lazy imports: miss_audit imports Weights from this module, so a
     # top-level import here would be circular.
     from .gap_mining import upload_gaps
-    from .miss_audit import PeerItem, apply_miss_report, audit_misses
+    from .miss_audit import (PeerItem, apply_miss_report, audit_misses,
+                             write_peer_items)
 
     base = base or data_dir()
     run_at = utcnow()
@@ -307,11 +387,53 @@ def run_learning_stage(base: str | None = None) -> dict:
         })
         known_gap_ids.add(gap.video_id)
         gap_candidates_recorded += 1
-    # No recorded comments exist in the packet stores (RSS packets carry
-    # titles only), so orphaned-demand mining has nothing honest to read.
-    orphaned_comments_checked = 0
+    # Orphaned demand (task 96): mine the RECORDED comments on Khabri
+    # 2.0 videos for unanswered part-2 / coverage / song-name asks.
+    # Nothing is fetched here — the comments already sit in
+    # packets.jsonl (youtube_comments collector). Hits are deduped by
+    # (video_id, comment) into orphaned_demand.jsonl.
+    from .gap_mining import orphaned_demand
+
+    khabri_comments = _khabri_comments(base)
+    orphaned_comments_checked = len(khabri_comments)
+    demand_hits = orphaned_demand([c["comment"] for c in khabri_comments])
+    demand_store = JsonlStore("orphaned_demand", base=base)
+    known_demand = {
+        (str(r.get("video_id", "")), str(r.get("comment", "")))
+        for r in demand_store.read_all() if isinstance(r, dict)
+    }
+    orphaned_demand_recorded = 0
+    # Re-join each hit to its comment row (phrase match is on text).
+    hit_texts = {h["comment"] for h in demand_hits}
+    for comment in khabri_comments:
+        if comment["comment"] not in hit_texts:
+            continue
+        key = (comment["video_id"], comment["comment"])
+        if key in known_demand:
+            continue
+        phrase = next(
+            (h["phrase"] for h in demand_hits
+             if h["comment"] == comment["comment"]), "")
+        demand_store.append({
+            "video_id": comment["video_id"],
+            "comment": comment["comment"],
+            "phrase": phrase,
+            "author": comment["author"],
+            "published_at": comment["published_at"],
+            "like_count": comment["like_count"],
+            "found_at": run_at,
+            "source": "learning-stage",
+        })
+        known_demand.add(key)
+        orphaned_demand_recorded += 1
 
     # --- 3. Miss audit (task 97) ------------------------------------------
+    # Peer items are PRODUCED from the store first (task 97): peer
+    # clips/posts by Khabri 2.0, Soomro Says, Ducky and Rajab in
+    # packets.jsonl become peer_items.jsonl, so the audit always has
+    # data when the store has peer coverage. With no peer packets at
+    # all, the audit honestly reports nothing to audit.
+    peer_production = write_peer_items(base)
     peer_rows = JsonlStore("peer_items", base=base).read_all()
     if not peer_rows:
         miss_audit = {
@@ -321,22 +443,21 @@ def run_learning_stage(base: str | None = None) -> dict:
             "missed_creators": 0,
             "missed_slang": 0,
             "missed_clusters": 0,
+            "peer_items_built": peer_production["built"],
+            "peer_items_recorded": peer_production["recorded"],
         }
     else:
         our_entities = set()
         for lead in leads.values():
             our_entities.update(str(e).strip().lower() for e in lead.entities or [])
-        known_entities = set()
-        for rec in JsonlStore("graph_state", base=base).read_all():
-            if not isinstance(rec, dict):
-                continue
-            nodes = rec.get("nodes", [rec] if "canonical_name" in rec else [])
-            for node in nodes:
-                if isinstance(node, dict):
-                    if node.get("canonical_name"):
-                        known_entities.add(str(node["canonical_name"]).strip().lower())
-                    for alias in (node.get("aliases") or {}).values():
-                        known_entities.add(str(alias).strip().lower())
+        # "Known" for the audit is what WE have already covered or
+        # recruited — NOT every name in the entity graph. Peer entities
+        # are grounded in graph names (write_peer_items), so passing
+        # the whole graph as "known" would report zero missed creators
+        # by construction: a peer covering Rajab Butt IS a miss when
+        # none of our leads covers him, however well the graph knows
+        # the name. The ours-overlap above is the coverage test.
+        known_entities: set[str] = set()
         peers = [
             PeerItem(peer=str(r.get("peer", "")), title=str(r.get("title", "")),
                      entities=list(r.get("entities", []) or []),
@@ -365,11 +486,68 @@ def run_learning_stage(base: str | None = None) -> dict:
             "missed_creators": len(report.missed_creators),
             "missed_slang": len(report.missed_slang),
             "missed_clusters": len(report.missed_clusters),
+            "peer_items_built": peer_production["built"],
+            "peer_items_recorded": peer_production["recorded"],
             "applied": {
                 k: v for k, v in applied_summary.items()
                 if k != "weight_changes"
             },
         }
+
+    # --- 4. Race tracking (task 95) ---------------------------------------
+    # Build RaceRecords from the recorded packets (Mittified uploads vs
+    # Khabri 2.0 / Soomro Says uploads on the same story), compute
+    # win/loss from their real upload timestamps, and promote the
+    # first surface on a win. Records are deduped by story_id into
+    # races.jsonl; a re-run recomputes from the same packets and adds
+    # nothing new.
+    from .race import (build_race_records, lead_minutes,
+                       promote_first_surface, win_loss)
+
+    race_records = build_race_records(
+        JsonlStore("packets", base=base).read_all())
+    race_store = JsonlStore("races", base=base)
+    known_races = {
+        (str(r.get("story_id", "")), str(r.get("competitor", "")))
+        for r in race_store.read_all() if isinstance(r, dict)
+    }
+    races_recorded = 0
+    races_won = races_lost = races_promoted = 0
+    for rec in race_records:
+        outcome = win_loss(rec)
+        if outcome == "win":
+            races_won += 1
+        elif outcome == "loss":
+            races_lost += 1
+        key = (rec.story_id, rec.competitor)
+        if key in known_races:
+            continue
+        if outcome == "win" and promote_first_surface(weights, rec):
+            races_promoted += 1
+        race_store.append({
+            "story_id": rec.story_id,
+            "competitor": rec.competitor,
+            "competitor_upload_ts": rec.competitor_upload_ts,
+            "mittified_upload_ts": rec.mittified_upload_ts,
+            "lead_minutes": lead_minutes(rec),
+            "win_loss": outcome,
+            "first_surface": rec.first_surface,
+            "match_tokens": list(rec.match_tokens or []),
+            "recorded_at": run_at,
+            "source": "learning-stage",
+        })
+        known_races.add(key)
+        races_recorded += 1
+
+    # --- 5. Recorded performance (tasks 94 + 98) ------------------------
+    # Fold any already-recorded 7d video outcomes into the weights and
+    # recalibrate the velocity threshold from them. No network here —
+    # fetching lives in run_performance_stage; this step only applies
+    # what is already on disk, so the pipeline's learning stage moves
+    # weights + thresholds on every run that has performance data.
+    from .performance import apply_recorded_performance
+
+    performance = apply_recorded_performance(base)
 
     # --- Ledger (idempotency) ----------------------------------------------
     state["applied_decision_ids"] = sorted(applied_ids)
@@ -391,5 +569,13 @@ def run_learning_stage(base: str | None = None) -> dict:
         "gaps_found": len(gaps),
         "gap_candidates_recorded": gap_candidates_recorded,
         "orphaned_comments_checked": orphaned_comments_checked,
+        "orphaned_demand_found": len(demand_hits),
+        "orphaned_demand_recorded": orphaned_demand_recorded,
+        "races_built": len(race_records),
+        "races_recorded": races_recorded,
+        "races_won": races_won,
+        "races_lost": races_lost,
+        "races_promoted": races_promoted,
+        "performance": performance,
         "miss_audit": miss_audit,
     }

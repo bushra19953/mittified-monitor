@@ -59,3 +59,40 @@ def test_canonical_phrase_equality():
     assert canonical_phrase("proof?") == canonical_phrase("proof")
     assert canonical_phrase("Suboot do!") == canonical_phrase("suboot do")
     assert canonical_phrase("kia hua") == canonical_phrase("kya hua")
+
+
+def test_underscore_is_a_separator():
+    # Task 62 gap: handle-style and display-style names must merge.
+    assert normalize_entity("creator_alpha") == normalize_entity("Creator Alpha")
+    assert normalize_entity("creator_alpha") == "creatoralpha"
+    assert normalize_text("creator_alpha") == "creator alpha"
+    assert normalize_token("creator_alpha") == "creatoralpha"
+
+
+def test_urdu_script_twins_merge_with_roman():
+    # Task 62 gap: Urdu-script packets merge with their Roman-Urdu twin.
+    assert normalize_text("ثبوت چاہیے") == "suboot chahiye"
+    assert normalize_text("ثبوت چاہیے") == normalize_text("suboot chahiye")
+    assert normalize_text("فیک ڈرامہ") == "fake drama"
+    assert normalize_text("یہ فیک ہے") == "yeh fake hai"
+    assert normalize_entity("ڈکی بھائی") == normalize_entity("Ducky Bhai")
+    assert normalize_entity("ڈکی بھائی") == "duckybhai"
+    # vocalised Urdu (harakat) and attached punctuation still merge
+    assert normalize_text("ثَبوت") == "suboot"
+    assert normalize_text("ثبوت!") == "suboot"
+
+
+def test_devanagari_twins_merge_with_roman():
+    # Task 62 gap: Devanagari packets merge with their Roman twin.
+    assert normalize_text("सबूत चाहिए") == "suboot chahiye"
+    assert normalize_text("सबूत चाहिए") == normalize_text("saboot chahiye")
+    assert normalize_text("फेक ड्रामा") == "fake drama"
+    assert normalize_text("फेक") == "fake"
+    assert normalize_text("ड्रामा") == "drama"
+    assert normalize_entity("डकी भाई") == normalize_entity("Ducky Bhai")
+
+
+def test_script_fallback_transliteration():
+    # Words outside the word map still transliterate via the char maps.
+    assert normalize_text("پروف دو") == "proof do"
+    assert normalize_text("ثبوت دو") == "suboot do"

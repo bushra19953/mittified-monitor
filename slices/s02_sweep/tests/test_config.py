@@ -15,9 +15,13 @@ from config import (
 def test_defaults_validate():
     cfg = default_config()
     assert validate_config(cfg) == []
+    # Defaults are the REAL 8-surface feed list, verified live
+    # 2026-12-06 (packaging fix 2026-12-06): reddit + podcasts included.
     assert cfg_list(cfg, "sweep", "surfaces") == [
         "youtube", "instagram", "news", "x", "facebook", "tiktok",
+        "reddit", "podcasts",
     ]
+    assert cfg.getint("sweep", "max_items_total") == 1000
 
 
 def test_load_creates_file_when_missing(tmp_path):
@@ -73,4 +77,13 @@ def test_validate_catches_missing_key():
 
 def test_cfg_list_empty_value():
     cfg = default_config()
+    # The shipped defaults now carry the REAL verified YouTube feeds
+    # (Mittified + Khabri 2.0 channel RSS); an explicitly empty value
+    # still parses as [].
+    assert cfg_list(cfg, "mirrors", "youtube") == [
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ",
+    ]
+    assert cfg_list(cfg, "mirrors", "x") == []
+    cfg.set("mirrors", "youtube", "")
     assert cfg_list(cfg, "mirrors", "youtube") == []

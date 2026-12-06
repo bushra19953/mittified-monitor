@@ -240,14 +240,162 @@ def test_one_failing_post_does_not_kill_the_rest():
     assert "422" in adapter.last_errors[0]
 
 
-def test_fetch_comments_all_fail_raises():
+def test_fetch_comments_all_fail_returns_empty_with_errors():
+    """Defect B: comments are enrichment, not the sweep — even when
+    EVERY post fails (e.g. a transient 422 storm), the run must not
+    abort. The failure stays visible in last_errors instead."""
     def opener(url: str) -> bytes:
         raise urllib.error.HTTPError(url, 500, "Server Error", None, None)
 
     adapter = ArcticShiftAdapter(
         opener=opener, sleep=lambda s: None, min_interval_s=0)
-    with pytest.raises(RuntimeError, match="all posts failed"):
-        adapter.fetch_comments(["aaa", "bbb"], now=NOW)
+    packets = adapter.fetch_comments(["aaa", "bbb"], now=NOW)
+    assert packets == []
+    assert len(adapter.last_errors) == 2
+    assert all("aaa" in e or "bbb" in e for e in adapter.last_errors)
+
+
+def _timeout_422(url: str) -> urllib.error.HTTPError:
+    """Fresh HTTPError carrying Arctic Shift's timeout body (the body
+    is consumed on read, so each raise needs a new one)."""
+    import io
+
+    return urllib.error.HTTPError(
+        url, 422, "Unprocessable", {},
+        io.BytesIO(b'{"data": null, '
+                   b'"error": "Timeout. Maybe slow down a bit"}'))
+
+
+def test_timeout_422_is_retried_and_succeeds_on_second_attempt():
+    """Defect B, live shape: the first comments call 422s with the
+    server-timeout body, the identical retry returns 200."""
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def opener(url: str) -> bytes:
+        calls.append(url)
+        if len(calls) == 1:
+            raise _timeout_422(url)
+        return _bytes("arctic_shift_comments_sample.json")
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=sleeps.append, min_interval_s=0)
+    packets = adapter.fetch_comments_for_post("abc1234", now=NOW)
+    assert len(packets) == 2
+    assert len(calls) == 2
+    assert calls[0] == calls[1]  # identical retry, same request
+    assert sleeps == [5.0]  # backoff before the retry
+
+
+def test_timeout_422_persists_then_raises_with_server_text():
+    """A timeout that survives all retries still raises on the single
+    post — but with the server's "Timeout..." text and the attempt
+    count, so the cause is diagnosable instead of looking like a bad
+    post id. The multi-post caller still contains it (below)."""
+    sleeps: list[float] = []
+    adapter = ArcticShiftAdapter(
+        opener=lambda url: (_ for _ in ()).throw(_timeout_422(url)),
+        sleep=sleeps.append, min_interval_s=0)
+    with pytest.raises(RuntimeError, match="Timeout.*after 3 attempts"):
+        adapter.fetch_comments_for_post("abc1234", now=NOW)
+    assert sleeps == [5.0, 10.0]
+
+
+def test_persistent_timeout_422_skips_post_and_continues_run():
+    """Defect B end state: the timed-out post is skipped with its
+    reason recorded, the good post's comments still land, and the
+    run returns instead of raising."""
+    def opener(url: str) -> bytes:
+        if "link_id=badpost" in url:
+            raise _timeout_422(url)
+        return _bytes("arctic_shift_comments_sample.json")
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch_comments(["goodpost", "badpost"], now=NOW)
+    assert len(packets) == 2
+    assert len(adapter.last_errors) == 1
+    assert "badpost" in adapter.last_errors[0]
+    assert "Timeout" in adapter.last_errors[0]
+
+
+def test_non_timeout_422_raises_immediately_without_retry():
+    """Only the server-timeout 422 is retryable. Any other 422 is a
+    real rejection: one attempt, no backoff sleep."""
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def opener(url: str) -> bytes:
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 422, "Unprocessable", None, None)
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=sleeps.append, min_interval_s=0)
+    with pytest.raises(RuntimeError, match="HTTP 422"):
+        adapter.fetch_comments_for_post("abc1234", now=NOW)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_http_error_body_is_carried_into_the_message():
+    """The old code discarded the HTTPError body, so a timeout looked
+    like a bad per-post request. The server's error text must be in
+    the raised message."""
+    import io
+
+    def opener(url: str) -> bytes:
+        raise urllib.error.HTTPError(
+            url, 503, "Unavailable", {},
+            io.BytesIO(b'{"data": null, "error": "Upstream overloaded"}'))
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    with pytest.raises(RuntimeError, match="Upstream overloaded"):
+        adapter.fetch_comments_for_post("abc1234", now=NOW)
+
+
+def test_collect_comments_report_counts_failed_posts(tmp_path):
+    """A run where one post's comments call fails still returns a
+    report (never raises) with posts_failed + errors populated."""
+    import json
+
+    from reddit_arctic import collect_comments_for_packets
+
+    in_path = tmp_path / "in_packets.jsonl"
+    rows = [
+        {"platform": "reddit", "kind": "post",
+         "source_url": "https://www.reddit.com/r/Pakistan/comments/goodpost/slug/"},
+        {"platform": "reddit", "kind": "post",
+         "source_url": "https://www.reddit.com/r/Karachi/comments/badpost/other/"},
+    ]
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
+                       encoding="utf-8")
+    out_path = tmp_path / "out_packets.jsonl"
+
+    def opener(url: str) -> bytes:
+        if "link_id=badpost" in url:
+            raise _timeout_422(url)
+        # Rewrite the fixture's hardcoded link_id to the requested
+        # post, as the live API does (see the collect test above).
+        post_id = urllib.parse.parse_qs(
+            urllib.parse.urlparse(url).query)["link_id"][0]
+        payload = json.loads(_bytes("arctic_shift_comments_sample.json"))
+        for comment in payload["data"]:
+            comment["link_id"] = f"t3_{post_id}"
+        return json.dumps(payload).encode("utf-8")
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    report = collect_comments_for_packets(
+        str(in_path), str(out_path), adapter=adapter,
+        limit_per_post=25, now=NOW)
+    assert report["posts_tried"] == 2
+    assert report["posts_failed"] == 1
+    assert report["comment_packets"] == 2
+    assert report["per_post"] == {"goodpost": 2}
+    assert len(report["errors"]) == 1
+    assert "badpost" in report["errors"][0]
+    assert "Timeout" in report["errors"][0]
 
 
 def test_fetch_comments_empty_post_list_returns_empty():

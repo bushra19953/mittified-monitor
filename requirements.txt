@@ -1,5 +1,10 @@
 pytest>=8
-playwright>=1.44
+# NOTE (packaging fix 2026-12-06): playwright was REMOVED — no Python
+# file in the project imports it (verified by grep), no Playwright
+# session is launched anywhere, and the install guide no longer has a
+# storage_state.json step. The read-only cookie jar (s02 cookies.py)
+# only READS a Playwright-format storage_state file if the operator
+# supplies one; the app never creates or needs one.
 # TikTok direct collector (slices/s02_sweep/tiktok.py): yt-dlp/yt-dlp,
 # Unlicense. Proven live 2026-12-06 (v2026.12.06) on public TikTok
 # videos with no login, no cookies, no session. No impersonation dep

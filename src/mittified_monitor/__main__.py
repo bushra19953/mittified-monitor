@@ -106,9 +106,25 @@ def _run_sweep() -> int:
         reddit_adapter = None
     had_real_adapters = bool(adapters)
     if not adapters:
+        # Packaging fix (2026-12-06): the no-mirrors fallback used to
+        # feed the fixture through the real runner, storing fixture rows
+        # as real packets in packets.jsonl. The fixture pass is a smoke
+        # check only — run it against a throwaway scratch dir and store
+        # nothing in the real data dir.
+        import tempfile
+
         fixture = _fixture_path()
-        print("No mirrors configured in config.ini — fixture smoke pass.")
-        adapters = [RecordedSampleAdapter("youtube", fixture)]
+        scratch = tempfile.mkdtemp(prefix="mittified_fixture_smoke_")
+        smoke = SweepRunner(base=scratch).run(
+            [RecordedSampleAdapter("youtube", fixture)])
+        print("No mirrors configured in config.ini — fixture smoke pass "
+              "(scratch dir only; fixture rows are never stored as real "
+              "packets).")
+        print(f"fixture smoke: packets={smoke.total_packets} "
+              f"blocked={smoke.blocked} "
+              f"duplicates={smoke.duplicates} "
+              f"failed_surfaces={smoke.failed_surfaces or 'none'}")
+        return 0
     if had_real_adapters:
         # Comments + stories (2026-12-06 workstream): proven adapters
         # run in the SAME runner pass, after the post/clip adapters, so
@@ -235,15 +251,12 @@ def _run_miss_audit() -> int:
                       region=r.get("region", ""),
                       published_at=r.get("published_at", ""),
                       views=r.get("views", 0)) for r in peer_rows]
+    # Missed creators are the entities of stories we never covered;
+    # audit_misses already checks coverage against our lead entities.
+    # Do NOT seed this from graph_state: the graph holds competitor
+    # creators we merely observed as packets (e.g. Khabri 2.0), and
+    # filtering by them would hide real misses.
     known = set()
-    for rec in JsonlStore("graph_state", base=base).read_all():
-        nodes = rec.get("nodes", [rec] if "canonical_name" in rec else [])
-        for node in nodes:
-            if isinstance(node, dict):
-                if node.get("canonical_name"):
-                    known.add(str(node["canonical_name"]).strip().lower())
-                for alias in (node.get("aliases") or {}).values():
-                    known.add(str(alias).strip().lower())
     report = audit_misses(ours, peers, known, [])
     summary = apply_miss_report(
         Weights(), report,

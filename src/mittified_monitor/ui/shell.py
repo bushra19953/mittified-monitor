@@ -65,6 +65,15 @@ from s09_triage import context as context_mod  # noqa: E402
 from s09_triage import decisions as decisions_mod  # noqa: E402
 from s09_triage import previews as previews_mod  # noqa: E402
 from s09_triage import queue as queue_mod  # noqa: E402
+# s10_learning (tasks 91/99): priority badges + the judgment-only card
+# contract. Guarded — the triage UI must never die if the learning
+# slice is absent; the badge/audit then degrade to "not shown".
+try:
+    from s10_learning import badges as badges_mod  # noqa: E402
+    from s10_learning import judgment as judgment_mod  # noqa: E402
+except Exception:  # noqa: BLE001 — s10 missing must not break triage
+    badges_mod = None  # type: ignore
+    judgment_mod = None  # type: ignore
 from mittified_monitor.core.models import data_dir  # noqa: E402
 from mittified_monitor.ui import views as views_mod  # noqa: E402
 
@@ -208,6 +217,13 @@ class TriageApp:
             anchor="w", justify="left", wraplength=640,
         )
         self.title_label.pack(fill="x", padx=10, pady=(8, 2))
+        # Task 91 — priority badge: shown on the card whenever the story
+        # breaks on 2+ core surfaces (PRIORITY / PRIORITY · MULTI-SURFACE).
+        self.badge_label = tk.Label(
+            centre, text="", bg=CARD_BG, fg="#7a5c00",
+            font=("Segoe UI", 11, "bold"), anchor="w",
+        )
+        self.badge_label.pack(fill="x", padx=10)
         self.verdict_label = tk.Label(centre, text="", bg=CARD_BG, anchor="w")
         self.verdict_label.pack(fill="x", padx=10)
         self.line_labels = []
@@ -221,6 +237,31 @@ class TriageApp:
 
         self.preview_label = tk.Label(centre, text="", bg=CARD_BG, anchor="w")
         self.preview_label.pack(fill="x", padx=10, pady=(6, 0))
+        # Task 88 — inline filmstrip for cached clips: ffmpeg frames
+        # shown inside the card with prev/next + timestamps, so a clip
+        # is watchable without leaving the app. Hidden (emptied) for
+        # non-clip leads; when ffmpeg is missing the strip stays empty
+        # and the Play button below falls back to the OS player.
+        self.filmstrip_frame = tk.Frame(centre, bg=CARD_BG)
+        self.filmstrip_frame.pack(fill="x", padx=10, pady=(4, 0))
+        self.filmstrip_image = tk.Label(self.filmstrip_frame, bg=CARD_BG)
+        self.filmstrip_image.pack(anchor="w")
+        self.filmstrip_controls = tk.Frame(self.filmstrip_frame, bg=CARD_BG)
+        self.filmstrip_controls.pack(anchor="w")
+        self.filmstrip_prev = tk.Button(
+            self.filmstrip_controls, text="◀ Prev frame",
+            command=lambda: self._filmstrip_step(-1))
+        self.filmstrip_prev.pack(side="left", padx=(0, 4))
+        self.filmstrip_stamp = tk.Label(
+            self.filmstrip_controls, text="", bg=CARD_BG)
+        self.filmstrip_stamp.pack(side="left", padx=4)
+        self.filmstrip_next = tk.Button(
+            self.filmstrip_controls, text="Next frame ▶",
+            command=lambda: self._filmstrip_step(1))
+        self.filmstrip_next.pack(side="left", padx=4)
+        self._filmstrip_frames: list = []
+        self._filmstrip_index = 0
+        self._filmstrip_photo = None
         self.preview_text = tk.Text(centre, height=5, wrap="word", bg=CARD_BG)
         self.preview_text.pack(fill="x", padx=10, pady=2)
         self.preview_text.configure(state="disabled")
@@ -343,6 +384,10 @@ class TriageApp:
         lead = self.current_lead
         if lead is None:
             self.title_label.configure(text="Queue clear — nothing left to triage.")
+            self.badge_label.configure(text="", bg=CARD_BG)
+            self._current_badge = ""
+            self._clear_filmstrip()
+            self._card_violations = []
             for lab in self.line_labels:
                 lab.configure(text="")
             self.verdict_label.configure(text="")
@@ -355,6 +400,14 @@ class TriageApp:
         package = cards_mod.package_lead(lead, self._packets)
         line1, line2, line3 = cards_mod.reality_check(lead, package.primary)
         self.title_label.configure(text=lead.title or lead.lead_id)
+        # Task 91 — the priority badge renders on the card itself.
+        badge = (badges_mod.priority_badge(lead) if badges_mod is not None
+                 else "")
+        self._current_badge = badge
+        if badge:
+            self.badge_label.configure(text=f"⬢ {badge}", bg="#fff3cd")
+        else:
+            self.badge_label.configure(text="", bg=CARD_BG)
         for lab, line in zip(self.line_labels, (line1, line2, line3)):
             lab.configure(text=line)
 
@@ -368,18 +421,51 @@ class TriageApp:
 
         preview = self._preloader.get(lead, package.primary)
         self._current_preview = preview
+        self._clear_filmstrip()
         if preview.kind in ("clip", "image") and preview.local_path:
-            self.preview_label.configure(
-                text=f"Preview: {preview.kind} cached locally — {preview.local_path}"
-            )
-            self.play_button.configure(
-                state="normal" if preview.kind == "clip" else "disabled"
-            )
-            self._show_image(preview.local_path)
+            if preview.kind == "clip":
+                # Task 88 — inline filmstrip first; the OS-player Play
+                # button stays as the fallback (label says so when the
+                # strip could not be built, e.g. ffmpeg missing).
+                frames = previews_mod.extract_filmstrip(
+                    preview.local_path,
+                    out_dir=os.path.join(self.base, "previews", ".filmstrip"))
+                if frames:
+                    self.preview_label.configure(
+                        text="Preview: clip — filmstrip inline "
+                             f"({len(frames)} frames)",
+                        image="",
+                    )
+                    self._photo = None
+                    self._filmstrip_frames = frames
+                    self._filmstrip_index = 0
+                    self._show_filmstrip_frame(0)
+                    self.play_button.configure(
+                        state="normal", text="▶ Play in media player")
+                else:
+                    reason = ("ffmpeg not found — install ffmpeg for "
+                              "inline playback" if not previews_mod.ffmpeg_available()
+                              else "frames could not be extracted")
+                    self.preview_label.configure(
+                        text=f"Preview: clip cached locally — {reason}",
+                        image="",
+                    )
+                    self._photo = None
+                    self.play_button.configure(
+                        state="normal",
+                        text="▶ Play in media player (no inline preview)")
+            else:
+                self.preview_label.configure(
+                    text=f"Preview: {preview.kind} cached locally — {preview.local_path}"
+                )
+                self.play_button.configure(state="disabled",
+                                           text="▶ Play cached clip")
+                self._show_image(preview.local_path)
         else:
             self.preview_label.configure(text=f"Preview: {preview.kind} — {preview.note}", image="")
             self._photo = None
-            self.play_button.configure(state="disabled")
+            self.play_button.configure(state="disabled",
+                                       text="▶ Play cached clip")
         self._set_text(self.preview_text, preview.text or "(no excerpt)")
 
         detail_lines = ["— Top heated comments —"]
@@ -416,6 +502,41 @@ class TriageApp:
                 )
         if not ctx.prior_feuds and not ctx.prior_coverage:
             detail_lines.append("(no prior feud or coverage on record)")
+        # Task 99 — audit the LIVE card against the judgment-only
+        # contract and surface the verdict on the card itself. A
+        # complete card passes; anything missing is named here instead
+        # of silently forcing tab-hopping / copy-paste / scrolling.
+        detail_lines.append("")
+        detail_lines.append("— Judgment audit (task 99) —")
+        card = {
+            "who": line1,
+            "receipt": line2,
+            "why": line3,
+            "primary_clip": (
+                self._filmstrip_frames[0]["frame_path"]
+                if self._filmstrip_frames else
+                (preview.local_path if preview.kind == "image"
+                 and preview.local_path else "")),
+            "top_comments": "\n".join(
+                f"@{c.creator_handle or '?'}: {c.text[:200]}"
+                for c in package.comments),
+            "prior_mentions": "\n".join(
+                f"{m.captured_at[:16]} [{m.platform}] {m.text[:160]}"
+                for m in package.prior_mentions),
+            "actions": "Cover / Watch / Kill",
+            "requires_external_tabs": False,
+            "requires_copy_paste": False,
+            "requires_manual_scroll": False,
+        }
+        self._last_card = card
+        violations = (judgment_mod.audit_lead_card(card)
+                      if judgment_mod is not None else [])
+        self._card_violations = violations
+        if not violations:
+            detail_lines.append("PASS — all 7 judgment fields inline.")
+        else:
+            detail_lines.append("NEEDS WORK — judgment-only violations:")
+            detail_lines.extend(f"  • {v}" for v in violations)
         self._set_text(self.detail_text, "\n".join(detail_lines))
 
         # Pre-load the NEXT lead's preview in the background (task 89).
@@ -437,6 +558,47 @@ class TriageApp:
         self._photo = photo
         self.preview_label.configure(image=photo)
         self.preview_label.image = photo
+
+    def _clear_filmstrip(self) -> None:
+        """Empty the inline filmstrip (new lead, or a non-clip lead)."""
+        self._filmstrip_frames = []
+        self._filmstrip_index = 0
+        self._filmstrip_photo = None
+        self.filmstrip_image.configure(image="")
+        self.filmstrip_stamp.configure(text="")
+        # No frames, no stepping: the controls stay visible but dead
+        # rather than vanishing and re-laying the card out per lead.
+        self.filmstrip_prev.configure(state="disabled")
+        self.filmstrip_next.configure(state="disabled")
+
+    def _show_filmstrip_frame(self, index: int) -> None:
+        """Show one filmstrip frame inline with its timestamp (task 88)."""
+        frames = self._filmstrip_frames
+        if not frames:
+            return
+        index = max(0, min(len(frames) - 1, index))
+        self._filmstrip_index = index
+        self.filmstrip_prev.configure(state="normal")
+        self.filmstrip_next.configure(state="normal")
+        frame = frames[index]
+        try:
+            photo = tk.PhotoImage(file=frame["frame_path"])
+        except tk.TclError:
+            self.filmstrip_image.configure(image="")
+            self.filmstrip_stamp.configure(
+                text=f"{previews_mod.filmstrip_label(frame)} (unreadable)")
+            return
+        self._filmstrip_photo = photo
+        self.filmstrip_image.configure(image=photo)
+        self.filmstrip_image.image = photo
+        self.filmstrip_stamp.configure(
+            text=previews_mod.filmstrip_label(frame))
+
+    def _filmstrip_step(self, delta: int) -> None:
+        """Step the inline filmstrip prev/next (task 88)."""
+        if not self._filmstrip_frames:
+            return
+        self._show_filmstrip_frame(self._filmstrip_index + delta)
 
     def _play_cached(self) -> None:
         preview = getattr(self, "_current_preview", None)

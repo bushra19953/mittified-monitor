@@ -17,6 +17,8 @@ from sweep import SweepRunner
 from tiktok import (
     DEFAULT_HANDLES,
     TikTokAdapter,
+    _system_ca_bundle_path,
+    _ytdlp_extra_opts,
     handles_from_config,
     is_login_wall_error,
     video_info_to_packet,
@@ -303,6 +305,82 @@ def test_poll_uses_ctx_now_for_capture_time():
     )
     packets = adapter.poll(ctx=Ctx())
     assert packets and packets[0].captured_at == NOW
+
+
+# --- egress CA / system certs (DEFECT A) ----------------------------------
+# yt-dlp's Requests handler trusts certifi ONLY and ignores the env CA
+# bundle, so after an egress CA rotation the profile leg fails with
+# CERTIFICATE_VERIFY_FAILED while stdlib urllib keeps working. The
+# adapter passes yt-dlp's ``no-certifi`` compat option whenever an env
+# CA bundle exists, switching yt-dlp to the system default certs.
+# Verification is never disabled: no ``nocheckcertificate`` anywhere.
+
+_CA_VARS = ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")
+
+
+def _clear_ca_env(monkeypatch):
+    for var in _CA_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_system_ca_bundle_path_prefers_ssl_cert_file(tmp_path, monkeypatch):
+    _clear_ca_env(monkeypatch)
+    first = tmp_path / "first.pem"
+    second = tmp_path / "second.pem"
+    first.write_text("x")
+    second.write_text("x")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(second))
+    monkeypatch.setenv("SSL_CERT_FILE", str(first))
+    assert _system_ca_bundle_path() == str(first)
+
+
+def test_system_ca_bundle_path_ignores_missing_file(tmp_path, monkeypatch):
+    _clear_ca_env(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "no-such.pem"))
+    assert _system_ca_bundle_path() is None
+    assert _ytdlp_extra_opts() == {}
+
+
+def test_system_ca_bundle_path_none_without_env(monkeypatch):
+    _clear_ca_env(monkeypatch)
+    assert _system_ca_bundle_path() is None
+    assert _ytdlp_extra_opts() == {}
+
+
+def test_poll_passes_no_certifi_when_env_ca_bundle_present(
+        tmp_path, monkeypatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("x")
+    _clear_ca_env(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    opts_seen = []
+    adapter = TikTokAdapter(
+        handles=["creator_alpha"],
+        ytdlp_factory=_make_factory(_routes(), opts_seen),
+        sleep=lambda s: None,
+        min_interval_s=0,
+    )
+    adapter.poll(ctx=None)
+    assert opts_seen, "adapter must call the yt-dlp factory"
+    for opts in opts_seen:
+        assert opts.get("compat_opts") == {"no-certifi"}
+        assert "nocheckcertificate" not in opts  # verification stays ON
+
+
+def test_poll_keeps_certifi_default_without_env_ca_bundle(monkeypatch):
+    _clear_ca_env(monkeypatch)
+    opts_seen = []
+    adapter = TikTokAdapter(
+        handles=["creator_alpha"],
+        ytdlp_factory=_make_factory(_routes(), opts_seen),
+        sleep=lambda s: None,
+        min_interval_s=0,
+    )
+    adapter.poll(ctx=None)
+    assert opts_seen, "adapter must call the yt-dlp factory"
+    for opts in opts_seen:
+        assert "compat_opts" not in opts  # Windows behaviour unchanged
+        assert "nocheckcertificate" not in opts
 
 
 # --- runner integration ---------------------------------------------------

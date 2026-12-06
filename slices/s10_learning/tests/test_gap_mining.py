@@ -64,3 +64,14 @@ def test_gemini_batch_rejects_oversize():
 
 def test_gemini_batch_empty():
     assert build_gemini_batch([]) == []
+
+
+def test_orphaned_demand_finds_song_name_requests():
+    """Task 96: 'song name?' is real orphaned demand — 5 of the 200
+    recorded Khabri 2.0 comments in the live store ask for the song
+    name and never get an answer."""
+    hits = orphaned_demand(
+        ["song name?", "outro song name?", "last song name?",
+         "great video", "song name at end ?"])
+    assert len(hits) == 4
+    assert all(h["phrase"] == "song name" for h in hits)

@@ -260,6 +260,152 @@ def test_missing_evidence_flags_stamped_on_scored_lead(tmp_path):
     assert "[MISSING_EVIDENCE] primary_video" not in flags
 
 
+def _seed_cluster_rows(base, rows):
+    """Seed clusters.jsonl with raw dict rows (production shape: the
+    gates stage writes {"cluster_id", "lead_id", "packet_ids"})."""
+    for row in rows:
+        JsonlStore("clusters", base=base).append(dict(row))
+
+
+def _seed_gated_rows(base, rows):
+    """Seed gated_stories.jsonl audit rows (cluster_id + packet_ids +
+    lead_id), the FIX 7 fallback source when clusters.jsonl is absent."""
+    for row in rows:
+        JsonlStore("gated_stories", base=base).append(dict(row))
+
+
+# --- FIX 7: lead -> packet linkage via the cluster mapping -------------
+
+def test_production_shape_clusters_jsonl_with_lead_id(tmp_path):
+    """clusters.jsonl rows carry lead_id = lead-<cluster_id> (the gates
+    stage's production shape). The lead must resolve its packets through
+    that row — the pre-fix code keyed the map by cluster_id and looked
+    it up by lead_id, so every production lead scored 0.0."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+        rumor_post("r1"),
+    ]
+    _seed_cluster_rows(base, [
+        {"cluster_id": "cluster-001", "lead_id": "lead-cluster-001",
+         "packet_ids": ["c1", "c2", "r1"]},
+    ])
+    leads = [Lead(lead_id="lead-cluster-001", title="Fictional story",
+                  entities=["creator_alpha"])]
+    _seed(base, leads, packets)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["leads_with_no_packets"] == 0
+    latest = _latest_leads(base)
+    assert latest["lead-cluster-001"]["score"] == 2.0
+    assert latest["lead-cluster-001"]["signal_to_noise"] == 2.0
+
+
+def test_cluster_row_without_lead_id_derives_it(tmp_path):
+    """A clusters.jsonl row with no lead_id field still links: the lead
+    id is derived as lead-<cluster_id>."""
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1")]
+    _seed_cluster_rows(base, [
+        {"cluster_id": "cluster-9", "packet_ids": ["c1"]},
+    ])
+    leads = [Lead(lead_id="lead-cluster-9", title="Story")]
+    _seed(base, leads, packets)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_with_no_packets"] == 0
+    assert _latest_leads(base)["lead-cluster-9"]["score"] == 1.0
+
+
+def test_gated_stories_fallback_when_no_clusters_file(tmp_path):
+    """No clusters.jsonl at all: the gated_stories.jsonl audit rows
+    (cluster_id + packet_ids + lead_id) resolve the lead's packets.
+    News-only shape mirrors a multi-outlet news cluster: 3 news posts
+    with URLs are 3 corroboration receipts, snr 3.0. (The stage scores
+    without early signals, so no phase bonus is added here.)"""
+    base = str(tmp_path)
+    packets = [
+        packet(f"n{i}", platform="news", kind="post",
+               url=f"https://example.invalid/n{i}")
+        for i in range(3)
+    ]
+    _seed_gated_rows(base, [
+        {"cluster_id": "cluster-042", "lead_id": "lead-cluster-042",
+         "packet_ids": ["n0", "n1", "n2"], "passed": True},
+    ])
+    leads = [Lead(lead_id="lead-cluster-042", title="News story")]
+    _seed(base, leads, packets)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_with_no_packets"] == 0
+    latest = _latest_leads(base)
+    assert latest["lead-cluster-042"]["signal_to_noise"] == 3.0
+    assert latest["lead-cluster-042"]["score"] == 3.0
+
+
+def test_clusters_jsonl_wins_over_gated_stories(tmp_path):
+    """Both sources present for the same lead: clusters.jsonl wins;
+    the audit row only fills leads the cluster file did not cover."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+        rumor_post("r1"),
+    ]
+    _seed_cluster_rows(base, [
+        {"cluster_id": "cluster-001", "lead_id": "lead-cluster-001",
+         "packet_ids": ["c1"]},
+    ])
+    _seed_gated_rows(base, [
+        {"cluster_id": "cluster-001", "lead_id": "lead-cluster-001",
+         "packet_ids": ["c1", "c2", "r1"], "passed": True},
+    ])
+    leads = [Lead(lead_id="lead-cluster-001", title="Story")]
+    _seed(base, leads, packets)
+
+    run_scoring_stage(base=base)
+
+    # Only the cluster file's single clip is attached (score 1.0), not
+    # the audit row's three packets (which would score 2.0).
+    assert _latest_leads(base)["lead-cluster-001"]["score"] == 1.0
+
+
+def test_gated_stories_fills_lead_missing_from_clusters(tmp_path):
+    """clusters.jsonl covers lead A; the audit row covers lead B, which
+    the cluster file missed. Both leads resolve (per-lead fallback)."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+    ]
+    _seed_cluster_rows(base, [
+        {"cluster_id": "cluster-a", "lead_id": "lead-cluster-a",
+         "packet_ids": ["c1"]},
+    ])
+    _seed_gated_rows(base, [
+        {"cluster_id": "cluster-b", "lead_id": "lead-cluster-b",
+         "packet_ids": ["c2"], "passed": True},
+    ])
+    leads = [
+        Lead(lead_id="lead-cluster-a", title="A"),
+        Lead(lead_id="lead-cluster-b", title="B"),
+    ]
+    _seed(base, leads, packets)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 2
+    assert result["leads_with_no_packets"] == 0
+    latest = _latest_leads(base)
+    assert latest["lead-cluster-a"]["score"] == 1.0
+    assert latest["lead-cluster-b"]["score"] == 1.0
+
+
 def test_import_path_is_exactly_as_the_runner_expects():
     from s08_scoring.scoring import run_scoring_stage as imported
 

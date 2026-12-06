@@ -55,3 +55,33 @@ def test_scan_sections_reports_per_section():
 
 def test_empty_comments_never_spike():
     assert detect_spikes([], []) == []
+
+
+def _flood(text, n=15):
+    return [
+        {"author": f"fan_{i}", "text": text, "platform": "youtube",
+         "section_url": "https://www.youtube.com/watch?v=FAKE0001",
+         "at": f"2026-12-05T10:{i:02d}:00+00:00"}
+        for i in range(n)
+    ]
+
+
+def test_saboot_variant_flood_spikes_like_suboot_flood():
+    # Task 49 fix (verifier probe): 15x "saboot dikhao" used to yield
+    # 0 spikes while the identical "suboot dikhao" flood spiked at 15.0.
+    suboot = detect_spikes(_flood("suboot dikhao"), [])
+    saboot = detect_spikes(_flood("saboot dikhao"), [])
+    assert {s.phrase: s for s in suboot}["suboot"].ratio == 15.0
+    assert {s.phrase: s for s in saboot}["suboot"].ratio == 15.0
+    assert {s.phrase: s for s in saboot}["suboot"].current_count == 15
+
+
+def test_sabot_and_fek_variant_floods_spike_too():
+    sabot = detect_spikes(_flood("sabot dikhao, full clip kahan hai"), [])
+    assert {s.phrase for s in sabot} == {"suboot"}
+    fek = detect_spikes(_flood("yeh fek video hai"), [])
+    assert {s.phrase for s in fek} == {"fake"}
+
+
+def test_variant_flood_still_needs_minimum_count():
+    assert detect_spikes(_flood("saboot dikhao", n=2), []) == []

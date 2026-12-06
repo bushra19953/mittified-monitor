@@ -53,10 +53,12 @@ def test_scheduler_xml_parses_and_has_jittered_sweep():
     assert root.find("t:RegistrationInfo/t:URI", NS).text == r"\MittifiedMonitor\Sweeps"
     trigger = root.find("t:Triggers/t:CalendarTrigger", NS)
     assert trigger is not None
-    assert trigger.find("t:RandomDelay", NS).text == "PT30M"
+    # Jittered 1-2h cycles: 1h repetition + 1h random delay.
+    assert trigger.find("t:RandomDelay", NS).text == "PT1H"
     rep = trigger.find("t:Repetition", NS)
     assert rep.find("t:Interval", NS).text == "PT1H"
-    assert rep.find("t:Duration", NS).text == "PT16H"
+    # Overnight coverage: repetition runs the full 24h, not 16h.
+    assert rep.find("t:Duration", NS).text == "PT24H"
     principal = root.find("t:Principals/t:Principal", NS)
     assert principal.find("t:LogonType", NS).text == "InteractiveToken"
     assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
@@ -64,6 +66,31 @@ def test_scheduler_xml_parses_and_has_jittered_sweep():
     assert action.find("t:Command", NS).text.endswith("MittifiedMonitor.exe")
     assert "--sweep" in action.find("t:Arguments", NS).text
     assert root.find("t:Settings/t:ExecutionTimeLimit", NS).text == "PT30M"
+    # Hidden window: no console flash on every run.
+    assert root.find("t:Settings/t:Hidden", NS).text == "true"
+
+
+def test_miss_audit_xml_is_weekly_sunday_hidden():
+    """Task 97: the weekly miss-audit is its own scheduled task
+    (Sunday 09:00, --miss-audit, hidden)."""
+    path = os.path.join(ROOT, "MittifiedMonitor-MissAudit.xml")
+    tree = ET.parse(path)
+    root = tree.getroot()
+    assert root.tag.endswith("Task")
+    assert root.find("t:RegistrationInfo/t:URI", NS).text == (
+        r"\MittifiedMonitor\MissAudit")
+    trigger = root.find("t:Triggers/t:CalendarTrigger", NS)
+    assert trigger is not None
+    assert trigger.find("t:StartBoundary", NS).text.endswith("T09:00:00")
+    week = trigger.find("t:ScheduleByWeek", NS)
+    assert week is not None
+    assert week.find("t:DaysOfWeek/t:Sunday", NS) is not None
+    assert week.find("t:WeeksInterval", NS).text == "1"
+    action = root.find("t:Actions/t:Exec", NS)
+    assert "--miss-audit" in action.find("t:Arguments", NS).text
+    assert root.find("t:Settings/t:Hidden", NS).text == "true"
+    principal = root.find("t:Principals/t:Principal", NS)
+    assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
 
 
 def test_install_md_covers_exact_steps():
@@ -75,8 +102,66 @@ def test_install_md_covers_exact_steps():
         "--sweep",
         "--miss-audit",
         "%LOCALAPPDATA%\\MittifiedMonitor",
-        "storage_state.json",
         "schtasks /delete",
         "SmartScreen",
+        # Distribution is a GitHub clone, never a copied venv.
+        "git clone https://github.com/bushra19953/mittified-monitor",
+        "Never copy the",
+        # Verification expectations: a sweep writes these two files.
+        "packets.jsonl",
+        "config.ini",
+        # The weekly audit has its own shipped XML.
+        "MittifiedMonitor-MissAudit.xml",
     ):
         assert needle in text, f"INSTALL.md missing: {needle}"
+    # The dead Playwright storage_state step is gone: the guide must
+    # not tell the operator to place a session file anywhere.
+    assert "place the session file at" not in text
+    assert "If you use Playwright read-only sessions" not in text
+
+
+def test_requirements_has_no_playwright():
+    """Packaging fix: playwright is gone from requirements — grep
+    proves no Python file imports it, and no Playwright session is
+    launched anywhere."""
+    import re
+
+    text = open(os.path.join(ROOT, "requirements.txt"),
+                encoding="utf-8").read()
+    assert "playwright" not in text.lower() or "REMOVED" in text
+    assert not re.search(r"^playwright[>=<]", text, re.MULTILINE)
+    for dirpath, _, files in os.walk(os.path.join(ROOT, "slices")):
+        if "tests" in dirpath or "__pycache__" in dirpath:
+            continue
+        for fname in files:
+            if not fname.endswith(".py"):
+                continue
+            src = open(os.path.join(dirpath, fname),
+                       encoding="utf-8").read()
+            assert "import playwright" not in src
+            assert "from playwright" not in src
+    src_main = open(os.path.join(ROOT, "src", "mittified_monitor",
+                                 "__main__.py"), encoding="utf-8").read()
+    assert "playwright" not in src_main.lower()
+
+
+def test_shipped_defaults_are_the_real_feed_list():
+    """Packaging fix: a fresh install sweeps the real 8-surface feed
+    list, not an empty mirror list (fixture smoke pass)."""
+    import sys
+
+    sys.path.insert(0, os.path.join(ROOT, "slices", "s02_sweep"))
+    from config import cfg_list, default_config
+
+    cfg = default_config()
+    assert cfg_list(cfg, "sweep", "surfaces") == [
+        "youtube", "instagram", "news", "x", "facebook", "tiktok",
+        "reddit", "podcasts",
+    ]
+    assert len(cfg_list(cfg, "mirrors", "youtube")) == 2
+    assert cfg_list(cfg, "mirrors", "instagram") == [
+        "mittified", "duckybhai", "soomrosays"]
+    assert cfg_list(cfg, "mirrors", "reddit") == ["Pakistan", "PAK", "Karachi"]
+    assert len(cfg_list(cfg, "mirrors", "podcasts")) == 3
+    assert cfg_list(cfg, "mirrors", "news")[0].startswith(
+        "https://news.google.com/rss/search?q=Ducky+Bhai")

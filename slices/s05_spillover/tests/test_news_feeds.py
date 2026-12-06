@@ -132,7 +132,7 @@ def test_google_news_fixture_parses_source_as_handle():
     assert all(p.platform == "news" for p in packets)
     assert packets[0].text.startswith("Creator Alpha indicted")
     assert packets[0].source_url.startswith("https://news.google.com/rss/articles/")
-    assert packets[0].metrics["published"] == "Sat, 05 Dec 2026 08:00:00 GMT"
+    assert packets[0].metrics["published"] == "2026-12-05T08:00:00+00:00"  # FIX 5: ISO-8601 normalized at ingest
     assert packets[0].metrics["feed_url"].startswith("https://news.google.com/rss/")
     # Attribution gate (task 17) passes: handle + https URL + timestamp.
     assert all(p.creator_handle.strip() and p.source_url and p.captured_at

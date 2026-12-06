@@ -51,6 +51,16 @@ class AssetIsolationError(ValueError):
     """Raised when an automated session would touch a real login/profile."""
 
 
+class SessionExpired(RuntimeError):
+    """Raised by an adapter when its session dies mid-poll (task 2).
+
+    The sweep runner catches this (never the adapter's caller) and
+    switches that surface to its unauthenticated fallback plan via
+    :meth:`IsolatedSession.expired_fallback` — the sweep continues on
+    public surfaces instead of dying or re-logging in.
+    """
+
+
 def _normalise_path(path: str) -> str:
     return os.path.normpath(path).replace("/", "\\").lower()
 

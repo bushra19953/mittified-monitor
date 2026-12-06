@@ -9,12 +9,48 @@ import pytest
 from s08_scoring.clip_prep import (
     ClipSegment,
     apply_plan,
+    auto_plan_trim,
+    detect_silence,
     plan_trim,
+    probe_duration,
+    segments_from_silence,
     sha256_file,
     strip_clutter,
 )
 
 FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+
+def _make_tone_clip(tmp_path, name="tone.mp4",
+                    parts=(("tone", 3, 440), ("silence", 3, 0), ("tone", 4, 880))):
+    """Real clip with tone/silence blocks: (kind, seconds, freq) per part.
+
+    Default is 3s 440Hz tone, 3s digital silence, 4s 880Hz tone — the
+    silence the detector must find is exactly the middle 3–6s.
+    """
+    src = tmp_path / name
+    total = sum(d for _, d, _ in parts)
+    inputs = []
+    audio_inputs = []
+    for i, (kind, dur, freq) in enumerate(parts):
+        if kind == "tone":
+            inputs += ["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={dur}"]
+        else:
+            inputs += ["-f", "lavfi", "-i", f"aevalsrc=0:duration={dur}"]
+        audio_inputs.append(f"[{i}:a]")
+    cmd = [FFMPEG, "-y", "-v", "error"] + inputs + [
+        "-f", "lavfi", "-i",
+        f"testsrc=duration={total}:size=128x128:rate=10",
+        "-filter_complex",
+        "".join(audio_inputs) + f"concat=n={len(parts)}:v=0:a=1[a]",
+        "-map", f"{len(parts)}:v", "-map", "[a]",
+        "-t", str(total), "-c:v", "mpeg4", "-c:a", "aac", str(src),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        pytest.skip(f"could not generate fixture video: {result.stderr[-200:]}")
+    return str(src)
 
 
 def _make_source(tmp_path, name="src.mp4", duration=3):
@@ -123,3 +159,75 @@ def test_apply_single_segment_trim(tmp_path):
     assert result["status"] == "done"
     assert (tmp_path / "out.mp4").exists()
     assert sha256_file(src) == sha_before
+
+
+# --- Task 79: automatic silence detection (real ffmpeg) -----------------
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_detect_silence_finds_generated_gap(tmp_path):
+    src = _make_tone_clip(tmp_path)  # tone 0-3s, silence 3-6s, tone 6-10s
+    assert probe_duration(src) == pytest.approx(10.0, abs=0.05)
+    ranges = detect_silence(src, noise_db=-30.0, min_duration=0.5)
+    assert len(ranges) == 1
+    start, end = ranges[0]
+    assert start == pytest.approx(3.0, abs=0.15)
+    assert end == pytest.approx(6.0, abs=0.15)
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_segments_from_silence_keeps_sound_only(tmp_path):
+    src = _make_tone_clip(tmp_path)
+    segments = segments_from_silence(src)
+    assert [(s.start_s, s.end_s, s.label) for s in segments] == [
+        (pytest.approx(0.0, abs=0.15), pytest.approx(3.0, abs=0.15), "keep"),
+        (pytest.approx(3.0, abs=0.15), pytest.approx(6.0, abs=0.15), "silence"),
+        (pytest.approx(6.0, abs=0.15), pytest.approx(10.0, abs=0.15), "keep"),
+    ]
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_auto_plan_trim_trims_silence_and_preserves_original(tmp_path):
+    src = _make_tone_clip(tmp_path)
+    sha_before = sha256_file(src)
+    plan = auto_plan_trim(src, str(tmp_path / "out.mp4"))
+    assert plan.silence_ranges and len(plan.silence_ranges) == 1
+    assert [round(s.start_s, 1) for s in plan.keep_segments] == [0.0, 6.0]
+    result = apply_plan(plan)
+    assert result["status"] == "done"
+    assert result["exists"] is True
+    assert sha256_file(src) == sha_before
+    assert result["original_sha256_after"] == sha_before
+    out_dur = probe_duration(str(tmp_path / "out.mp4"))
+    assert out_dur == pytest.approx(7.0, abs=0.5)  # 3s + 4s kept
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_detect_silence_trailing_gap_closed_at_duration(tmp_path):
+    src = _make_tone_clip(
+        tmp_path, parts=(("tone", 3, 440), ("silence", 3, 0)))
+    ranges = detect_silence(src, duration=6.0)
+    assert len(ranges) == 1
+    assert ranges[0][0] == pytest.approx(3.0, abs=0.15)
+    assert ranges[0][1] == pytest.approx(6.0, abs=0.15)
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_detect_silence_all_tone_finds_nothing(tmp_path):
+    src = _make_tone_clip(
+        tmp_path, parts=(("tone", 3, 440), ("tone", 3, 880)))
+    assert detect_silence(src) == []
+    segments = segments_from_silence(src)
+    assert len(segments) == 1 and segments[0].label == "keep"
+    assert segments[0].start_s == 0.0
+    assert segments[0].end_s == pytest.approx(6.0, abs=0.15)
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_detect_silence_without_ffmpeg_raises(tmp_path):
+    src = _make_source(tmp_path)  # real file, so duration probes succeed
+    with pytest.raises(RuntimeError, match="ffmpeg not found"):
+        detect_silence(src, ffmpeg_path="definitely-not-ffmpeg")
+    with pytest.raises(RuntimeError, match="ffmpeg not found"):
+        auto_plan_trim(src, str(tmp_path / "out.mp4"),
+                       ffmpeg_path="definitely-not-ffmpeg")

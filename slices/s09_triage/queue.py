@@ -84,6 +84,10 @@ class MorningQueue:
     total_considered: int = 0
     estimated_review_seconds: int = 0
     built_at: str = ""
+    #: (lead_id, reason) for every eligible lead the ready-to-cut gate
+    #: (task 92) kept out of the shortlist — the queue never silently
+    #: drops a story; the reason names why it is not ready to cut.
+    excluded: list = field(default_factory=list)
 
     @property
     def review_budget_ok(self) -> bool:
@@ -300,7 +304,17 @@ def build_morning_queue(
     if flash is not None:
         write_flash_state(base, flash.lead_id, moment.date().isoformat())
 
-    shortlist = eligible[:size]
+    # Task 92 — the shortlist is capped to READY-TO-CUT stories only.
+    # build_shortlist (s10) enforces the gate every sweep/queue build:
+    # primary receipt present, not blocked/quarantined, no missing
+    # evidence, positive score, SNR >= 1.0. Every lead it leaves out
+    # comes back with a named reason on queue.excluded — a lead with
+    # no receipt can no longer appear in the queue and show only
+    # [MISSING_EVIDENCE] on its card. The Flash tier (task 82) is a
+    # spike alert, not a cut candidate, so it is not gated here.
+    from s10_learning.shortlist import build_shortlist
+
+    shortlist, excluded = build_shortlist(eligible, cap=size)
     return MorningQueue(
         shortlist=shortlist,
         flash=flash,
@@ -310,4 +324,5 @@ def build_morning_queue(
         total_considered=len(eligible),
         estimated_review_seconds=len(shortlist) * per_card,
         built_at=utcnow(),
+        excluded=excluded,
     )

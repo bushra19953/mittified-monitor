@@ -18,10 +18,20 @@ job (s05).
 
 from __future__ import annotations
 
+import re
+
 from mittified_monitor.core.models import Lead
 
 from .aliases import candidate_id_for, normalise_handle
 from .models import CollisionEvent, RecruitmentCandidate
+
+# Task 33: explicit callout / legal-notice markers in public post text.
+# Detection is deliberately literal — a packet counts as a collision signal
+# only when it names the clash outright; nothing is inferred from tone.
+CALLOUT_MARKERS = ("callout", "calls out", "called out", "exposes", "exposed")
+LEGAL_MARKERS = ("legal notice", "lawyer notice", "lawyer's notice",
+                 "sent a notice", "sends a notice")
+MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z_][\w.]{0,29})")
 
 VERIFIED_STATUSES = ("new", "watching", "covered")
 COLLISION_KINDS = ("callout", "podcast_clip", "legal_notice")
@@ -162,4 +172,65 @@ def detect_collision(
             f"(established big name)"
         ),
         discovered_at=now or event.detected_at,
+    )
+
+
+def _packet_text(packet) -> str:
+    if isinstance(packet, dict):
+        return str(packet.get("text") or "")
+    return str(getattr(packet, "text", "") or "")
+
+
+def _packet_field(packet, name: str, default=""):
+    if isinstance(packet, dict):
+        return packet.get(name, default)
+    return getattr(packet, name, default)
+
+
+def collision_event_from_packet(packet) -> CollisionEvent | None:
+    """Task 33: read a collision signal off one newly arrived packet.
+
+    Two sources, structured first: (1) `metrics["collision"]` — a dict
+    with small_handle / big_handle / kind, written by the human/Gemini-Web
+    reading that tagged the clash; (2) literal text markers — the packet's
+    own creator issues a "callout"/"exposes" or a "legal notice" naming
+    another handle with @mention. The packet's creator is the small side;
+    the mentioned handle is the big side. Returns None when the packet
+    carries no collision signal. `detect_collision` still decides whether
+    the clash is a recruitment case (big must be established).
+    """
+    metrics = _packet_field(packet, "metrics", {}) or {}
+    if isinstance(metrics, dict):
+        structured = metrics.get("collision")
+        if isinstance(structured, dict):
+            small = str(structured.get("small_handle") or "")
+            big = str(structured.get("big_handle") or "")
+            kind = str(structured.get("kind") or "")
+            if small and big and kind in COLLISION_KINDS:
+                return CollisionEvent(
+                    small_handle=small, big_handle=big, kind=kind,
+                    evidence_url=str(_packet_field(packet, "source_url", "") or ""),
+                    detected_at=str(_packet_field(packet, "captured_at", "") or ""),
+                )
+    text = _packet_text(packet)
+    lowered = text.lower()
+    kind = ""
+    if any(m in lowered for m in CALLOUT_MARKERS):
+        kind = "callout"
+    elif any(m in lowered for m in LEGAL_MARKERS):
+        kind = "legal_notice"
+    if not kind:
+        return None
+    small = str(_packet_field(packet, "creator_handle", "") or "").strip()
+    if not small:
+        return None
+    mentions = [f"@{m.group(1).rstrip('.')}" for m in MENTION_RE.finditer(text)]
+    big = next((m for m in mentions
+                if normalise_handle(m) != normalise_handle(small)), "")
+    if not big:
+        return None
+    return CollisionEvent(
+        small_handle=small, big_handle=big, kind=kind,
+        evidence_url=str(_packet_field(packet, "source_url", "") or ""),
+        detected_at=str(_packet_field(packet, "captured_at", "") or ""),
     )

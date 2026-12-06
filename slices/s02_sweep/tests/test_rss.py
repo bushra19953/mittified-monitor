@@ -144,7 +144,10 @@ def test_parses_podcast_rss_items():
         "https://www.example.com/podcasts/creator-alpha/ep1"
     assert first.text == \
         "Creator Alpha revealed that Rival Gamma copied his format"
-    assert first.metrics["published"] == "Mon, 01 Dec 2026 10:00:00 GMT"
+    assert first.metrics["published"] == "2026-12-01T10:00:00+00:00"
+    # FIX 5: RFC-2822 <pubDate> is normalized to ISO-8601 UTC at ingest,
+    # with published_iso as the canonical key.
+    assert first.metrics["published_iso"] == "2026-12-01T10:00:00+00:00"
     assert first.metrics["podcast"] is True
     assert first.metrics["duration_seconds"] == 3900  # 01:05:00
     assert first.metrics["long_form"] is True
@@ -258,3 +261,142 @@ def test_youtube_video_entries_are_clips_community_stays_post():
     assert by_url["https://www.youtube.com/watch?v=v1"] == "clip"
     assert by_url["https://www.youtube.com/shorts/s1"] == "clip"
     assert by_url["https://www.youtube.com/post/c1"] == "post"
+
+
+# --- FIX 5: published-date normalization to ISO-8601 at ingest ----------
+
+def test_normalize_published_rfc2822():
+    """RFC-2822 <pubDate> values become ISO-8601 UTC strings."""
+    from rss import normalize_published
+
+    assert normalize_published("Thu, 03 Dec 2026 06:41:12 GMT") == \
+        "2026-12-03T06:41:12+00:00"
+    # Date-only RFC-2822 (e.g. "Tue, 24 Feb 2026") -> midnight UTC.
+    assert normalize_published("Tue, 24 Feb 2026") == \
+        "2026-02-24T00:00:00+00:00"
+    # Numeric zone offset is converted to UTC, not kept as-is.
+    assert normalize_published("Thu, 03 Dec 2026 06:41:12 +0530") == \
+        "2026-12-03T01:11:12+00:00"
+
+
+def test_normalize_published_iso_passthrough():
+    """Already-ISO Atom <published> values pass through unchanged."""
+    from rss import normalize_published
+
+    assert normalize_published("2026-12-01T07:30:00+00:00") == \
+        "2026-12-01T07:30:00+00:00"
+    assert normalize_published("2026-12-01T07:30:00Z") == \
+        "2026-12-01T07:30:00+00:00"
+
+
+def test_normalize_published_unparseable_kept_raw():
+    """Unparseable values are returned unchanged — never a crash, never
+    a dropped packet; the caller flags them instead."""
+    from rss import normalize_published
+
+    assert normalize_published("not a date") == "not a date"
+    assert normalize_published("") == ""
+
+
+def _rss_feed_bytes(pubdate: str) -> bytes:
+    return (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<rss version="2.0"><channel><title>News</title>'
+        b'<item><title>Story one</title>'
+        b'<link>https://www.example.com/story/1</link>'
+        b'<pubDate>' + pubdate.encode("utf-8") + b'</pubDate>'
+        b'</item></channel></rss>'
+    )
+
+
+def test_rss_ingest_normalizes_news_pubdate():
+    """A news RSS item's RFC-2822 pubDate lands as ISO in metrics, with
+    published_iso as the canonical key."""
+    adapter = RssAdapter("https://www.example.com/feed/news",
+                         surface="news",
+                         opener=lambda url: _rss_feed_bytes(
+                             "Thu, 03 Dec 2026 06:41:12 GMT"),
+                         sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch(now="2026-12-06T08:00:00+00:00")
+    assert len(packets) == 1
+    assert packets[0].metrics["published"] == "2026-12-03T06:41:12+00:00"
+    assert packets[0].metrics["published_iso"] == \
+        "2026-12-03T06:41:12+00:00"
+    assert "published_parse_failed" not in packets[0].metrics
+
+
+def test_rss_ingest_unparseable_pubdate_keeps_packet():
+    """A garbage pubDate never drops the packet: raw value is kept and
+    the parse failure is flagged in metrics."""
+    adapter = RssAdapter("https://www.example.com/feed/news",
+                         surface="news",
+                         opener=lambda url: _rss_feed_bytes("sometime-ish"),
+                         sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch(now="2026-12-06T08:00:00+00:00")
+    assert len(packets) == 1
+    assert packets[0].metrics["published"] == "sometime-ish"
+    assert packets[0].metrics["published_parse_failed"] is True
+    assert "published_iso" not in packets[0].metrics
+
+
+def test_backfill_normalizes_store_copy(tmp_path):
+    """backfill_published rewrites a store copy: RFC rows become ISO,
+    ISO rows are untouched, unparseable rows are flagged, counts are
+    reported. Fixture rows only — never the live store."""
+    import json
+
+    from rss import backfill_published
+
+    rows = [
+        {"packet_id": "rss-0000000001", "platform": "news",
+         "metrics": {"published": "Thu, 03 Dec 2026 06:41:12 GMT"}},
+        {"packet_id": "rss-0000000002", "platform": "news",
+         "metrics": {"published": "Tue, 24 Feb 2026"}},
+        {"packet_id": "rss-0000000003", "platform": "youtube",
+         "metrics": {"published": "2026-07-06T04:16:57+00:00"}},
+        {"packet_id": "rss-0000000004", "platform": "news",
+         "metrics": {"published": "not a date"}},
+        {"packet_id": "rss-0000000005", "platform": "news",
+         "metrics": {}},
+    ]
+    store = tmp_path / "packets.jsonl"
+    store.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
+                     encoding="utf-8")
+    counts = backfill_published(tmp_path)
+    assert counts["total"] == 5
+    assert counts["rfc_before"] == 2
+    assert counts["normalized"] == 2
+    assert counts["already_iso"] == 1
+    assert counts["parse_failed"] == 1
+    assert counts["no_date"] == 1
+    assert len(counts["examples"]) == 2
+    assert counts["failed_examples"][0][0] == "rss-0000000004"
+    after = [json.loads(line) for line in
+             store.read_text(encoding="utf-8").splitlines()]
+    assert after[0]["metrics"]["published"] == "2026-12-03T06:41:12+00:00"
+    assert after[0]["metrics"]["published_iso"] == \
+        "2026-12-03T06:41:12+00:00"
+    assert after[1]["metrics"]["published"] == "2026-02-24T00:00:00+00:00"
+    assert after[2]["metrics"]["published"] == "2026-07-06T04:16:57+00:00"
+    assert "published_iso" not in after[2]["metrics"]
+    assert after[3]["metrics"]["published"] == "not a date"
+    assert after[3]["metrics"]["published_parse_failed"] is True
+    assert after[4]["metrics"] == {}
+
+
+def test_backfill_dry_run_writes_nothing(tmp_path):
+    """--dry-run equivalent: counts are computed but the file is not
+    rewritten."""
+    import json
+
+    from rss import backfill_published
+
+    store = tmp_path / "packets.jsonl"
+    store.write_text(
+        json.dumps({"packet_id": "rss-0000000001", "platform": "news",
+                    "metrics": {"published":
+                                "Thu, 03 Dec 2026 06:41:12 GMT"}}) + "\n",
+        encoding="utf-8")
+    counts = backfill_published(tmp_path, dry_run=True)
+    assert counts["normalized"] == 1
+    assert "Thu, 03 Dec 2026" in store.read_text(encoding="utf-8")

@@ -27,6 +27,7 @@ from mittified_monitor.core.models import (
 from mittified_monitor.core.store import JsonlStore
 
 from .discovery import extract_description_credits, extract_mentions
+from .entities import enrich_packets
 
 # --- task 21: edge bump weights per interaction kind -------------------------
 BUMP_WEIGHTS = {
@@ -249,6 +250,11 @@ class LivingGraph:
 # --- pipeline stage: packets -> living graph ----------------------------------
 
 PACKETS_STORE = "packets"
+# Enriched packets (metrics["entities"] populated by entities.enrich_packets)
+# are appended here, one row per packet, so downstream stages can read
+# entity-bearing packets without the graph stage rewriting packets.jsonl
+# (the store is append-only and packets.jsonl is the sweep's record).
+ENRICHED_PACKETS_STORE = "packets_enriched"
 
 
 def _normalise_handle(name: str) -> str:
@@ -272,6 +278,21 @@ def run_graph_stage(base: str | None = None) -> dict:
     (persisted in the snapshot) are skipped, so edges are never bumped
     twice for the same packet.
 
+    FIX 1 hook: packets are enriched with ``entities.enrich_packets``
+    before graph building (corpus-mined recurring phrases need the full
+    packet list), and each newly processed packet's enriched row is
+    appended to ``packets_enriched.jsonl`` (one row per packet ever, via
+    the same processed-id guard), so downstream clustering can read
+    entity-bearing packets without the graph stage rewriting
+    ``packets.jsonl`` (the store is append-only and packets.jsonl is the
+    sweep's record). The graph itself is deliberately UNCHANGED by
+    enrichment — no entity nodes or edges are added here, so node/edge
+    counts keep their existing meaning (creator + mention graph); entity
+    co-occurrence edges are a separate later step, not smuggled in with
+    this fix. ``run_gates_stage`` still reads ``packets.jsonl`` today,
+    so the parent must point it at the enriched store (or merge the
+    entities) for the fix to reach the queue — see the FIX 1 report.
+
     No breakout scores are passed to the tick: RSS packets carry no view
     counts, so no velocity signal exists at this stage — a node earns an
     active slot only from a velocity score (velocity.py / later stages)
@@ -290,7 +311,13 @@ def run_graph_stage(base: str | None = None) -> dict:
     skipped = 0
     mentions_found = 0
     edges_bumped = 0
+    packets_enriched = 0
+    entities_found: set[str] = set()
 
+    # Parse first (counting skips exactly as before), then enrich the
+    # whole corpus: recurring-phrase mining needs every packet, including
+    # ones already applied to the graph in an earlier run.
+    parsed: list[AssetPacket] = []
     for row in rows:
         if not isinstance(row, dict):
             skipped += 1
@@ -300,10 +327,17 @@ def run_graph_stage(base: str | None = None) -> dict:
         except TypeError:
             skipped += 1
             continue
-        handle = (packet.creator_handle or "").strip()
-        if not packet.packet_id or not handle:
+        if not packet.packet_id or not (packet.creator_handle or "").strip():
             skipped += 1
             continue
+        parsed.append(packet)
+    enriched = {p.packet_id: p for p in enrich_packets(parsed)}
+
+    enriched_store = JsonlStore(ENRICHED_PACKETS_STORE, base=base)
+
+    for packet in parsed:
+        packet = enriched[packet.packet_id]
+        handle = (packet.creator_handle or "").strip()
         if packet.packet_id in graph.processed_packet_ids:
             continue  # already applied — re-run safe, no double bump
         at = packet.captured_at or utcnow()
@@ -318,6 +352,11 @@ def run_graph_stage(base: str | None = None) -> dict:
             node.last_seen_at = at
         if packet.platform:
             node.aliases[packet.platform] = handle
+
+        # FIX 1: count the distinct entity keys this packet carries
+        # (report only — the graph itself takes no entity nodes/edges).
+        for key in (packet.metrics or {}).get("entities") or []:
+            entities_found.add(key)
 
         texts = [packet.text or ""]
         description = (packet.metrics or {}).get("description")
@@ -339,6 +378,8 @@ def run_graph_stage(base: str | None = None) -> dict:
             edges_bumped += 1
 
         graph.processed_packet_ids.add(packet.packet_id)
+        enriched_store.append(to_dict(packet))
+        packets_enriched += 1
         processed += 1
 
     tick_report = graph.tick()
@@ -352,5 +393,7 @@ def run_graph_stage(base: str | None = None) -> dict:
         "active_nodes": len(graph.active_nodes()),
         "mentions_found": mentions_found,
         "edges_bumped": edges_bumped,
+        "packets_enriched": packets_enriched,
+        "entities_found": len(entities_found),
         "tick": tick_report,
     }

@@ -14,9 +14,17 @@ across the surfaces present in the ledger plus the six known surfaces.
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timedelta, timezone
 
 from .textutil import parse_ts
+
+# Flat-file name for the persisted attention map inside a data dir
+# (task 5: plain flat files). SweepRunner writes it after every
+# attention run and reloads it on the next run, so the polling
+# interval a surface earned keeps applying until the ledger changes.
+ATTENTION_FILENAME = "attention.json"
 
 SURFACES = ("youtube", "instagram", "x", "facebook", "tiktok", "news")
 
@@ -85,3 +93,51 @@ def shift_attention(
         )
         out[platform] = attention.__dict__
     return out
+
+
+def save_attention(path: str, attention_map: dict[str, dict]) -> None:
+    """Persist an attention map as flat JSON (``{"attention": {...}}``)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"attention": attention_map}, f, ensure_ascii=False, indent=2)
+
+
+def load_attention(path: str) -> dict[str, dict]:
+    """Load a persisted attention map; missing/malformed file -> {}.
+
+    Accepts both the wrapped ``{"attention": {...}}`` form written by
+    :func:`save_attention` and a bare ``{platform: {...}}`` map.
+    """
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    inner = data.get("attention", data)
+    return inner if isinstance(inner, dict) else {}
+
+
+def attention_interval_min(attention_map: dict | None, platform: str,
+                           default: int = BASE_INTERVAL_MIN) -> int:
+    """Poll interval (minutes) for one surface from an attention map.
+
+    Accepts the shift_attention dict-of-dicts form
+    (``{"tiktok": {"poll_interval_min": 20, ...}}``) and the plain
+    ``{"tiktok": 20}`` form. Unknown surface -> ``default`` (90).
+    """
+    if not attention_map:
+        return default
+    entry = attention_map.get(platform)
+    if isinstance(entry, dict):
+        try:
+            return int(entry.get("poll_interval_min", default))
+        except (TypeError, ValueError):
+            return default
+    if isinstance(entry, (int, float)):
+        return int(entry)
+    return default

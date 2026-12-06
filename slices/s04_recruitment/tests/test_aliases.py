@@ -87,3 +87,20 @@ def test_merge_nodes_unions_aliases_and_takes_maxima():
     # inputs untouched
     assert primary.aliases == {"youtube": "alpha"}
     assert duplicate.subscribers == 25_000
+
+
+# --- task 35: spike re-prioritisation -----------------------------------------
+
+def test_reprioritise_surfaces_moves_fan_out_first():
+    from recruitment.aliases import reprioritise_surfaces
+
+    assert reprioritise_surfaces(
+        ["x", "instagram", "youtube"],
+        ["facebook", "tiktok", "youtube", "instagram"]) == [
+            "instagram", "youtube", "facebook", "tiktok"]
+    # No fan-out match: order untouched.
+    assert reprioritise_surfaces(
+        ["news"], ["youtube", "instagram"]) == ["youtube", "instagram"]
+    # Already first: unchanged.
+    assert reprioritise_surfaces(
+        ["youtube"], ["youtube", "instagram"]) == ["youtube", "instagram"]

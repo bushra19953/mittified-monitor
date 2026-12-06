@@ -100,3 +100,14 @@ class AliasIndex:
             state=state,
             last_seen_at=last_seen,
         )
+
+
+def reprioritise_surfaces(fan_out: list[str], current_order: list[str]) -> list[str]:
+    """Task 35 trigger (pure): move the fan-out surfaces to the front of a
+    polling order, in fan-out order (spiked surface first), keeping the
+    relative order of everything else. Surfaces in neither list are
+    untouched; a surface already first stays first. The sweep calls this
+    the moment a spike is detected so the linked surfaces poll next."""
+    wanted = [s for s in (fan_out or []) if s in current_order]
+    rest = [s for s in current_order if s not in wanted]
+    return wanted + rest

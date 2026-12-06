@@ -170,9 +170,15 @@ def canonical_key(
 
 
 # --- probation state machine (activity bursts; see module docstring) ----------
+# Task 26 (MAD): a below-median run this many MADs below the creator's own
+# median weekly rate is a SEVERE flop and counts double toward demotion.
+SEVERE_BELOW_MEDIAN_Z = -2.0
+
+
 def update_probation_state(prev: CreatorHistory | None, burst: bool,
                            below_median: bool, now: datetime,
-                           allow_probation: bool = True) -> dict:
+                           allow_probation: bool = True,
+                           below_median_z: float | None = None) -> dict:
     """Next probation fields for one creator after one run.
 
     burst: this run saw an independent posting burst.
@@ -182,6 +188,11 @@ def update_probation_state(prev: CreatorHistory | None, burst: bool,
         their bursts are still counted (burst_count/burst_times) but
         they are never (re-)placed on probation: probation is for
         rising names OUTSIDE the roster (task 29).
+    below_median_z: robust z-score of this run's posting rate against the
+        creator's own median/MAD weekly rate (task 26). A below-median
+        run at z <= -2.0 is a severe MAD flop and counts DOUBLE toward
+        the 5-streak — so the same median with a tight MAD demotes
+        faster than with a wide MAD. None keeps the plain single step.
     Returns the probation_* fields + burst_count/burst_times/
     below_median_streak to store on the history. Pure: inputs untouched.
     """
@@ -223,7 +234,11 @@ def update_probation_state(prev: CreatorHistory | None, burst: bool,
                 state = "graduated"
         streak = 0
     elif below_median:
-        streak += 1
+        step = 1
+        if (below_median_z is not None
+                and below_median_z <= SEVERE_BELOW_MEDIAN_Z):
+            step = 2  # task 26: severe MAD flop counts double
+        streak += step
         if state == "probation" and streak >= DEMOTION_STREAK:
             state = "demoted"
     else:
@@ -375,7 +390,8 @@ def build_creator_histories(
         )
         probation = update_probation_state(
             prev, burst, below_median, moment,
-            allow_probation=allow_probation)
+            allow_probation=allow_probation,
+            below_median_z=own_z if below_median else None)
         span = (
             (dated[-1] - dated[0]).total_seconds() / 86400.0
             if len(dated) >= 2 else 0.0

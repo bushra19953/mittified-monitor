@@ -43,10 +43,22 @@ Handles: read from ``[tiktok] handles`` in config.ini when present;
 otherwise the verified defaults below. A handle is added only after
 its public profile is verified from a public source — never a private
 account, never a guessed handle.
+
+Trust store (DEFECT A, 2026-12-06): in the Hatch sandbox the egress
+MITMs TLS with a rotating CA carried in the platform bundle
+(``SSL_CERT_FILE``). yt-dlp's Requests handler trusts certifi ONLY
+and ignores that bundle, so the profile leg fails with
+CERTIFICATE_VERIFY_FAILED after every CA rotation while the stdlib
+urllib comments leg keeps working. The adapter therefore passes
+yt-dlp's ``no-certifi`` compat option whenever an env CA bundle is
+present, switching yt-dlp to the system default certs (which honour
+the env bundle). Verification stays fully on; on Windows, where no
+env bundle exists, the option is not passed and nothing changes.
 """
 
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime, timezone
 
@@ -106,6 +118,55 @@ def is_login_wall_error(exc: BaseException) -> bool:
     """True when a yt-dlp failure smells like auth / bot-blocking."""
     msg = str(exc).lower()
     return any(marker in msg for marker in _LOGIN_WALL_MARKERS)
+
+
+# Env CA-bundle variables, in the same order curl_cffi checks them.
+# DEFECT A (2026-12-06): the sandbox egress MITMs TLS with a Hatch CA
+# that lives in the platform bundle these variables point at — and
+# ROTATES it (old CA E8:9F... appended to the venv certifi 07:45 PKT,
+# replaced by D9:31... at 08:31 PKT). yt-dlp's default handler is
+# Requests (preference +100 over Urllib 0 and CurlCFFI -100), and its
+# Requests/Urllib handlers build their SSL context from certifi ONLY
+# (``ssl_load_certs`` loads ``certifi.where()`` and ignores
+# SSL_CERT_FILE / REQUESTS_CA_BUNDLE / the system store entirely) —
+# so after a rotation the profile leg fails with
+# CERTIFICATE_VERIFY_FAILED while the comments leg (stdlib urllib,
+# which honours SSL_CERT_FILE) keeps working. Proven live 2026-12-06
+# ~08:50 PKT: adapter path failed, urllib + curl_cffi 200 on the same
+# URL in the same environment.
+_ENV_CA_BUNDLE_VARS = ("SSL_CERT_FILE", "CURL_CA_BUNDLE",
+                       "REQUESTS_CA_BUNDLE")
+
+
+def _system_ca_bundle_path() -> str | None:
+    """Path of the platform CA bundle when one is configured, else None.
+
+    Sandbox-only: the Hatch egress sets SSL_CERT_FILE to a bundle it
+    maintains (and rotates). On Zubair's Windows no such variable
+    exists and this returns None, so yt-dlp keeps its default certifi
+    trust store there — byte-identical behaviour.
+    """
+    for var in _ENV_CA_BUNDLE_VARS:
+        path = os.environ.get(var)
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _ytdlp_extra_opts() -> dict:
+    """Extra yt-dlp options for this environment (empty on Windows).
+
+    With an env CA bundle present, pass yt-dlp's ``no-certifi``
+    compat option: it flips the Requests/Urllib handlers from
+    certifi-only trust to the system default certs
+    (``load_default_certs`` honours SSL_CERT_FILE, so the bundle the
+    platform rotates is what gets trusted). Verification stays fully
+    ON — this only changes WHICH trust store is used, never disables
+    it. No ``nocheckcertificate`` anywhere, ever.
+    """
+    if _system_ca_bundle_path() is not None:
+        return {"compat_opts": {"no-certifi"}}
+    return {}
 
 
 def _iso_from_timestamp(timestamp) -> str | None:
@@ -234,6 +295,7 @@ class TikTokAdapter:
             "extract_flat": "in_playlist",
             "playlistend": self.per_handle,
         }
+        opts.update(_ytdlp_extra_opts())
         url = f"https://www.tiktok.com/@{handle}"
         self._pace()
         try:
@@ -264,6 +326,7 @@ class TikTokAdapter:
             "quiet": True,
             "no_warnings": True,
         }
+        opts.update(_ytdlp_extra_opts())
         self._pace()
         try:
             with self._ytdlp_factory(opts) as ydl:

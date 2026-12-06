@@ -15,12 +15,17 @@ DEFAULTS = """\
 # Mittified Monitor — plain-text config.
 # Edit any value, save, restart the sweep. `reset_config` restores this file.
 # Times are minutes unless a key says otherwise. Weights are plain numbers.
+# DEFAULTS are the REAL 8-surface feed list, verified live 2026-12-06
+# (copied from the live config — no guessed URLs/handles; the Soomro
+# Says YouTube channel ID is still unknown and is NOT in here).
+# A fresh install therefore sweeps real public feeds, not an empty
+# mirror list that falls back to the fixture smoke pass.
 
 [sweep]
 # Surfaces polled in one bounded pass, in this order.
-surfaces = youtube, instagram, news, x, facebook, tiktok
-max_items_per_surface = 50
-max_items_total = 200
+surfaces = youtube, instagram, news, x, facebook, tiktok, reddit, podcasts
+max_items_per_surface = 200
+max_items_total = 1000
 # Hard wall-clock budget for one sweep pass, seconds.
 time_budget_seconds = 900
 
@@ -56,27 +61,18 @@ comment_spike_weight = 1.0
 view_velocity_weight = 1.0
 cross_surface_weight = 1.0
 
-[mirrors]
-# Public mirrors / RSS endpoints per surface, comma-separated.
-# Empty means "no mirror configured — fall back to the bookmark queue".
-# youtube entries are channel RSS feeds:
-#   https://www.youtube.com/feeds/videos.xml?channel_id=<CHANNEL_ID>
-youtube =
-instagram =
-news =
-x =
-facebook =
-tiktok =
+[x]
+# Public X handles polled via the FxTwitter public embed API (no login,
+# no session — see slices/s02_sweep/fxtwitter.py). No keyword search:
+# the FxTwitter search endpoint is 503, so discovery is handle-based.
+# Verified live 2026-12-06: duckybhai, AroobJatoi, rajabbutt94.
+handles = duckybhai, AroobJatoi, rajabbutt94
 
 [facebook]
-# Public Facebook Pages polled by the stdlib adapter
-# (slices/s02_sweep/facebook.py) — one latest post per page per pass.
-# Pages verified live 2026-12-06, no login, no cookies, no stealth:
-# duckybhaivlogs (Ducky Bhai's public Page), ThePakistanConnect
-# (2.2M-follower creator-drama aggregator), RajabButt.pk (Rajab Butt's
-# official store Page). Add a page only after verifying its public
-# Page exists; never a personal profile, never a guessed handle.
-# Empty falls back to the verified defaults above.
+# Public Facebook Pages polled via the vendored timeline-JSON technique
+# (no login, no session — see slices/s02_sweep/facebook.py). One latest
+# post per page per pass. Verified live 2026-12-06. RajabButt.pk is a
+# store page (weak drama source) — kept as a verified default.
 pages = duckybhaivlogs, ThePakistanConnect, RajabButt.pk
 
 [tiktok]
@@ -103,6 +99,29 @@ stories_enabled = true
 # The sweep's per-adapter cap also applies (see [sweep]).
 max_videos = 30
 max_comments_per_video = 50
+
+[mirrors]
+# Public mirrors / RSS endpoints per surface, comma-separated.
+# Empty means "no mirror configured — fall back to the bookmark queue".
+# youtube entries are channel RSS feeds:
+#   https://www.youtube.com/feeds/videos.xml?channel_id=<CHANNEL_ID>
+youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ
+# Third feed slot (Soomro Says): channel ID UNKNOWN — do NOT guess it.
+# Add its feed URL here only once the real channel ID is verified
+# from a public source (e.g. the channel's own page / public search).
+instagram = mittified, duckybhai, soomrosays
+news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
+x =
+facebook =
+tiktok =
+reddit = Pakistan, PAK, Karachi
+# Reddit via the Arctic Shift public archive API (no login, no key —
+# see slices/s02_sweep/reddit_arctic.py). Values are subreddit NAMES,
+# not URLs; the RSS loop skips this surface. Lahore left out: it
+# 422-timed-out twice in live verification; re-add once stable.
+podcasts = https://anchor.fm/s/d124a00/podcast/rss, https://anchor.fm/s/36c5ffa4/podcast/rss, https://rss.buzzsprout.com/1598179.rss
+# Podcasts: The Pakistan Experience, Thought Behind Things (Muzamil Hasan),
+# Crime Stories of Pakistan (kept: Pakistani long-form crime, FIR-adjacent).
 """
 
 REQUIRED = {

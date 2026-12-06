@@ -128,3 +128,54 @@ def test_config_override_and_corrupt_config(data_dir, now, tmp_path):
         f.write("{not json")
     q = queue_mod.build_morning_queue(base=data_dir, now=now)
     assert len(q.shortlist) == 4  # falls back to constants, never crashes
+
+
+def test_ready_gate_excludes_no_receipt_lead_with_named_reason(tmp_path, now):
+    """Task 92: the queue only serves ready-to-cut leads (build_shortlist
+    runs inside build_morning_queue); a lead with no primary receipt is
+    excluded and the exclusion names its reason on queue.excluded."""
+    from mittified_monitor.core.store import JsonlStore
+
+    base = str(tmp_path)
+    ready = {
+        "lead_id": "ready-1", "title": "Ready fixture story",
+        "entities": ["@fixture_creator_a"], "platforms": ["youtube"],
+        "earliest_receipt_at": "2026-12-06T07:30:00+00:00",
+        "earliest_receipt_url": "https://example.invalid/watch?v=ready1",
+        "score": 80.0, "signal_to_noise": 2.0, "temperature": "outrage",
+        "status": "new", "created_at": "2026-12-06T06:00:00+00:00",
+    }
+    no_receipt = {
+        "lead_id": "no-receipt-1", "title": "Chatter with no receipt",
+        "entities": ["@fixture_creator_b"], "platforms": ["x"],
+        "earliest_receipt_at": "", "earliest_receipt_url": "",
+        "score": 95.0, "signal_to_noise": 5.0, "temperature": "outrage",
+        "status": "new", "created_at": "2026-12-06T06:00:00+00:00",
+    }
+    store = JsonlStore("leads", base=base)
+    store.append(ready)
+    store.append(no_receipt)
+    q = queue_mod.build_morning_queue(base=base, now=now)
+    ids = [lead.lead_id for lead in q.shortlist]
+    assert ids == ["ready-1"]  # higher score, no receipt still loses
+    assert ("no-receipt-1", "no primary receipt") in q.excluded
+    assert q.total_considered == 2  # considered, then gated out
+
+
+def test_ready_gate_excludes_low_snr_lead_with_named_reason(tmp_path, now):
+    """Task 92: SNR < 1.0 is not ready-to-cut, however high the score."""
+    from mittified_monitor.core.store import JsonlStore
+
+    base = str(tmp_path)
+    store = JsonlStore("leads", base=base)
+    store.append({
+        "lead_id": "rumor-1", "title": "High-score rumour",
+        "entities": ["@fixture_creator_a"], "platforms": ["youtube"],
+        "earliest_receipt_at": "2026-12-06T07:30:00+00:00",
+        "earliest_receipt_url": "https://example.invalid/watch?v=rumor1",
+        "score": 99.0, "signal_to_noise": 0.4, "temperature": "outrage",
+        "status": "new", "created_at": "2026-12-06T06:00:00+00:00",
+    })
+    q = queue_mod.build_morning_queue(base=base, now=now)
+    assert q.shortlist == []
+    assert q.excluded == [("rumor-1", "signal-to-noise 0.40 < 1.0")]

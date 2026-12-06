@@ -20,6 +20,17 @@ def test_fingerprint_changes_in_new_window():
     assert a != b
 
 
+def test_fingerprint_merges_handle_and_display_names():
+    # Task 76 gap: spelling/style variants of the same pair are one feud.
+    a = feud_fingerprint("Ducky Bhai", "Creator Alpha", "2026-12-01T10:00:00+00:00")
+    b = feud_fingerprint("ducky bhai official", "creator_alpha", "2026-12-01T18:30:00+00:00")
+    assert a == b
+    c = feud_fingerprint("ducky_bhai", "creator alpha", "2026-12-01T10:00:00+00:00")
+    assert a == c
+    d = feud_fingerprint("Ducky Bhai", "Creator Beta", "2026-12-01T10:00:00+00:00")
+    assert a != d  # a genuinely different pair is still a different feud
+
+
 def test_rejected_and_covered_mute_watching_does_not():
     reg = FeudRegistry()
     fp = feud_fingerprint("creator_alpha", "creator_beta", "2026-12-01T10:00:00+00:00")
@@ -67,6 +78,24 @@ def test_direct_reply_reopens():
     reply = packet("r1", handle="creator_beta", kind="post", text="my reply",
                    metrics={"reply_to": "p-claim"})
     assert reg.new_proof_warrants_reopen(fp, reply) is True
+
+
+def test_direct_reply_from_handle_reopens_display_name_feud():
+    # Task 76 gap: a reply arriving under a handle-style name reopens a
+    # feud registered under the display-style entity name.
+    reg = FeudRegistry()
+    fp = feud_fingerprint("Creator Alpha", "Creator Beta", "2026-12-01T10:00:00+00:00")
+    reg.register_outcome(fp, "covered", entities=("Creator Alpha", "Creator Beta"))
+    reply = packet("r1", handle="creator_beta", kind="post", text="my reply",
+                   metrics={"reply_to": "p-claim"})
+    assert reg.new_proof_warrants_reopen(fp, reply) is True
+    # and the reverse: display-style reply handle, handle-style registry
+    reg2 = FeudRegistry()
+    fp2 = feud_fingerprint("creator_alpha", "creator_beta", "2026-12-01T10:00:00+00:00")
+    reg2.register_outcome(fp2, "covered", entities=("creator_alpha", "creator_beta"))
+    reply2 = packet("r2", handle="Creator Beta", kind="post", text="my reply",
+                    metrics={"reply_to": "p-claim"})
+    assert reg2.new_proof_warrants_reopen(fp2, reply2) is True
 
 
 def test_reply_from_outsider_does_not_reopen():

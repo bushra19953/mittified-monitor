@@ -15,9 +15,15 @@ reassigned.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from mittified_monitor.core.models import utcnow
+from mittified_monitor.core.store import JsonlStore
+
+DISCOVERY_CANDIDATES_STORE = "discovery_candidates"
+# Default discovery-cycle size: how many candidates one pass may queue for
+# monitoring. 40% of these slots are reserved (DiscoveryBudget).
+DEFAULT_DISCOVERY_SLOTS = 10
 
 # --- task 24: bandwidth reservation -------------------------------------------
 RESERVED_FRACTION = 0.40
@@ -163,3 +169,106 @@ class DiscoveryBudget:
         return Allocation(core=core, rising=rising,
                           reserved_unused=reserved - len(rising),
                           total_slots=total_slots)
+
+
+def _packet_fields(packet, name: str, default=""):
+    if isinstance(packet, dict):
+        return packet.get(name, default)
+    return getattr(packet, name, default)
+
+
+def _packet_metrics(packet) -> dict:
+    metrics = _packet_fields(packet, "metrics", {}) or {}
+    return metrics if isinstance(metrics, dict) else {}
+
+
+def run_discovery_cycle(packets, total_slots: int = DEFAULT_DISCOVERY_SLOTS,
+                        base: str | None = None, graph_nodes=None,
+                        now: str | None = None) -> dict:
+    """Task 24: one discovery cycle that actually honours the 40% reservation.
+
+    Extracts candidates from the packets' text (task 23), enriches each
+    candidate with public subscriber counts / biome — from the candidate's
+    own packet metrics first, then the graph roster's stored public counts
+    — partitions them into stale-loop core vs rising, allocates through
+    `DiscoveryBudget`, and persists ONLY the allocated candidates to
+    `discovery_candidates.jsonl` (the queue for monitoring).
+
+    Reserved slots are never handed to the stale loop: when rising
+    candidates are short, the leftover is reported as `reserved_unused`
+    and the core loop still gets only its 60%. Returns a report dict;
+    the on-disk store stays the ground truth for what was queued.
+    """
+    now = now or utcnow()
+    # Public counts per creator handle, from each creator's own packets.
+    own_counts: dict[str, dict] = {}
+    for packet in packets or []:
+        handle = str(_packet_fields(packet, "creator_handle", "") or "").strip()
+        if not handle:
+            continue
+        metrics = _packet_metrics(packet)
+        subs = int(metrics.get("subscribers") or 0)
+        biome = str(metrics.get("biome") or "").strip()
+        entry = own_counts.setdefault(handle.lower(), {"subscribers": 0, "biome": ""})
+        entry["subscribers"] = max(entry["subscribers"], subs)
+        entry["biome"] = entry["biome"] or biome
+    # Fallback: the graph roster's stored public subscriber counts.
+    roster_subs: dict[str, int] = {}
+    for node in graph_nodes or []:
+        if isinstance(node, dict):
+            name = str(node.get("canonical_name") or node.get("node_id") or "")
+            subs = int(node.get("subscribers") or 0)
+        else:
+            name = str(getattr(node, "canonical_name", "") or getattr(node, "node_id", ""))
+            subs = int(getattr(node, "subscribers", 0) or 0)
+        if name:
+            roster_subs[name.strip().lower()] = max(
+                roster_subs.get(name.strip().lower(), 0), subs)
+
+    found: dict[str, Candidate] = {}
+    for packet in packets or []:
+        text = str(_packet_fields(packet, "text", "") or "")
+        metrics = _packet_metrics(packet)
+        description = str(metrics.get("description") or "")
+        pinned = str(metrics.get("pinned_comment") or "")
+        news_tags = metrics.get("news_tags") or []
+        for cand in discover_candidates(
+                mentions_text=text, description_text=description,
+                pinned_comment_text=pinned, news_tags=news_tags,
+                source_url=str(_packet_fields(packet, "source_url", "") or ""),
+                at=now):
+            key = cand.key()
+            if key not in found:
+                found[key] = cand
+
+    for cand in found.values():
+        counts = own_counts.get(cand.key(), {})
+        subs = counts.get("subscribers", 0)
+        if not subs:
+            subs = roster_subs.get(cand.key(), 0)
+        cand.subscribers = subs
+        cand.biome = cand.biome or counts.get("biome", "")
+
+    candidates = list(found.values())
+    rising = [c for c in candidates if c.is_rising()]
+    core = [c for c in candidates if not c.is_rising()]
+    allocation = DiscoveryBudget().allocate(total_slots, core, rising)
+
+    queued: list[dict] = []
+    if base is not None:
+        store = JsonlStore(DISCOVERY_CANDIDATES_STORE, base=base)
+        for slot, cands in (("core", allocation.core),
+                            ("rising", allocation.rising)):
+            for cand in cands:
+                row = {**asdict(cand), "slot": slot, "allocated_at": now}
+                store.append(row)
+                queued.append(row)
+
+    return {
+        "total_candidates": len(candidates),
+        "core_queued": len(allocation.core),
+        "rising_queued": len(allocation.rising),
+        "reserved_unused": allocation.reserved_unused,
+        "total_slots": total_slots,
+        "queued": queued,
+    }

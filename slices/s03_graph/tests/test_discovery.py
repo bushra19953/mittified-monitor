@@ -94,3 +94,59 @@ def test_budget_rejects_bad_inputs():
         budget.allocate(-1, [], [])
     with pytest.raises(ValueError):
         DiscoveryBudget(reserved_fraction=1.5)
+
+
+# --- task 24: run_discovery_cycle honours the reservation in a real cycle ----
+
+def _pkt(packet_id, handle, text, subs=0, biome=""):
+    return {
+        "packet_id": packet_id,
+        "source_url": f"https://example.invalid/{packet_id}",
+        "captured_at": "2026-12-06T08:00:00+00:00",
+        "creator_handle": handle,
+        "platform": "youtube",
+        "kind": "post",
+        "text": text,
+        "metrics": {"subscribers": subs, "biome": biome},
+    }
+
+
+def test_run_discovery_cycle_holds_reserved_slots_back(tmp_path):
+    from s03_graph.discovery import run_discovery_cycle
+
+    # 6 stale-loop creators (5M subs each) mention each other, plus one
+    # rising creator (50k subs). 10 slots -> 4 reserved / 6 core.
+    packets = []
+    for i in range(6):
+        nxt = (i + 1) % 6
+        packets.append(_pkt(f"p{i}", f"@stale_{i}",
+                            f"Shoutout to @stale_{nxt} and @rising_star",
+                            subs=5_000_000))
+    packets.append(_pkt("p6", "@rising_star",
+                        "Thanks @stale_0 for the feature", subs=50_000))
+    report = run_discovery_cycle(packets, total_slots=10,
+                                 base=str(tmp_path))
+    # Core got exactly its 6 slots; the 3 unspent reserved slots were NOT
+    # handed to the stale loop.
+    assert report["core_queued"] == 6
+    assert report["rising_queued"] == 1
+    assert report["reserved_unused"] == 3
+    assert report["total_candidates"] == 7
+    from mittified_monitor.core.store import JsonlStore
+    rows = JsonlStore("discovery_candidates", base=str(tmp_path)).read_all()
+    assert len(rows) == 7
+    assert {r["slot"] for r in rows} == {"core", "rising"}
+    assert [r["name"] for r in rows if r["slot"] == "rising"] == ["@rising_star"]
+
+
+def test_run_discovery_cycle_starved_biome_counts_as_rising(tmp_path):
+    from s03_graph.discovery import run_discovery_cycle
+
+    packets = [
+        _pkt("p0", "@host", "New podcast ep ft. @podcast_desk", subs=0),
+        _pkt("p1", "@podcast_desk", "Clip from the show", subs=0, biome="podcasts"),
+    ]
+    report = run_discovery_cycle(packets, total_slots=10, base=str(tmp_path))
+    # @podcast_desk is rising via the starved biome even with unknown subs.
+    assert report["rising_queued"] == 1
+    assert report["reserved_unused"] == 3

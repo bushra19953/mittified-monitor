@@ -401,6 +401,60 @@ def test_defaults_cover_task_78_first_50_and_live_store_size():
     assert DEFAULT_MAX_VIDEOS == 30
 
 
+# --- egress CA / system certs (DEFECT A) ----------------------------------
+# Same stale-certifi treatment as tiktok.py: yt-dlp's Requests handler
+# trusts certifi ONLY and ignores the env CA bundle, so after an
+# egress CA rotation the comments leg fails with
+# CERTIFICATE_VERIFY_FAILED. The adapter passes yt-dlp's ``no-certifi``
+# compat option whenever an env CA bundle exists, switching yt-dlp to
+# the system default certs. Verification is never disabled: no
+# ``nocheckcertificate`` anywhere. Fixtures only — the fake factory
+# records the opts; no network.
+
+_CA_VARS = ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")
+
+
+def _clear_ca_env(monkeypatch):
+    for var in _CA_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_poll_passes_no_certifi_when_env_ca_bundle_present(
+        tmp_path, monkeypatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("x")
+    _clear_ca_env(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    opts_seen = []
+    adapter = YoutubeCommentsAdapter(
+        video_ids=[VID_A],
+        ytdlp_factory=_make_factory(_routes(), opts_seen),
+        sleep=lambda s: None,
+        min_interval_s=0,
+    )
+    adapter.poll(ctx=None)
+    assert opts_seen, "adapter must call the yt-dlp factory"
+    for opts in opts_seen:
+        assert opts.get("compat_opts") == {"no-certifi"}
+        assert "nocheckcertificate" not in opts  # verification stays ON
+
+
+def test_poll_keeps_certifi_default_without_env_ca_bundle(monkeypatch):
+    _clear_ca_env(monkeypatch)
+    opts_seen = []
+    adapter = YoutubeCommentsAdapter(
+        video_ids=[VID_A],
+        ytdlp_factory=_make_factory(_routes(), opts_seen),
+        sleep=lambda s: None,
+        min_interval_s=0,
+    )
+    adapter.poll(ctx=None)
+    assert opts_seen, "adapter must call the yt-dlp factory"
+    for opts in opts_seen:
+        assert "compat_opts" not in opts  # Windows behaviour unchanged
+        assert "nocheckcertificate" not in opts
+
+
 # --- runner integration ---------------------------------------------------
 
 def _read_jsonl(base, name):

@@ -26,6 +26,16 @@
   transcript manifests. The real 1,368-entity corpus is NOT in this
   workspace; loaders fail loudly with directions when it is absent.
   Fixtures under `fixtures/` are invented stand-ins, labelled `fixture`.
+- **Entity extraction** (`entities.py`, FIX 1): populates
+  `metrics["entities"]` on packets (handle/outlet, @mentions, credits,
+  acronyms, quoted phrases, corpus-mined recurring phrases), normalized
+  with s07's `normalize_entity`. Two corpus salience filters (doc-frequency
+  ceiling 2.5%, handle-concentration rule) keep standing topics and
+  show/host names from fusing unrelated packets; outlet handles are not
+  emitted on news/podcast platforms. `run_graph_stage` enriches packets
+  and appends enriched rows to `packets_enriched.jsonl` (one row per
+  packet ever); the graph itself takes no entity nodes/edges from this
+  fix, so node/edge counts keep their creator-graph meaning.
 
 ## Run the tests
 
@@ -34,7 +44,7 @@
 ..\..\.venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-78 tests, fixtures only, no network calls, no real handles.
+96 tests, fixtures only, no network calls, no real handles.
 
 ## Notes / known limits
 
@@ -53,3 +63,12 @@
   view velocity is never faked from mentions. Entities match on word
   boundaries; the 2-letter roster node "AI" is stoplisted (it matched
   "said"/"against" in 152 packets and faked 9 correlated stories).
+- FIX 1 (2026-12-06, `entities.py`): single-shared-entity merging is
+  chain-prone on a dense corpus — with default `cluster_packets` the
+  FWICE 7 sit in a 643-packet blob (FIX 2 text fallback) / 12-packet
+  cluster (entity rule only). At `min_shared_entities=2` they form
+  exactly 8 packets (the 7 + one genuine 8th FWICE article, Indian
+  Express rss-9082285640) under both rules, and the largest entity-only
+  cluster drops 602 -> 57. The threshold is s07's parameter: the gates
+  stage must call `cluster_packets(..., min_shared_entities=2)` for the
+  fix to land in the queue; entities alone do not set it.

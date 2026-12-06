@@ -10,12 +10,53 @@ Comments are plain dicts: ``{"author", "text", "at", "section_url",
 "platform"}`` — the shape collectors emit (task 14 snapshots). Rival
 handles are passed in by the caller (the graph owns them); the default
 phrase list is the SOP's own set plus near-synonyms, overridable.
+
+Phrase matching is variant-folded through s07's task-62 normaliser:
+"\"saboot\" / \"sabot\" / \"subot\"" all fold to "\"suboot\"", "\"fek\"" to
+"\"fake\"", so a Roman-Urdu spelling-variant flood spikes exactly like
+the canonical-spelling flood. The reported ``phrase`` stays the
+caller's original phrase string; only the matching is canonicalised.
 """
 
 from __future__ import annotations
 
 from .models import CommentSpike
 from .textutil import contains_phrase
+
+try:  # s07 task-62 normaliser: folds Roman-Urdu spelling variants
+    # ("saboot"/"sabot" -> "suboot", "fek" -> "fake") so a variant flood
+    # spikes exactly like the canonical-spelling flood. Precedent: s03
+    # imports s07 the same way (slices/s03_graph/entities.py).
+    from s07_gates.normalize import normalize_text as _fold_variants
+except ImportError:  # pragma: no cover - s07 missing; local fallback
+    # Minimal fold for the accusation vocabulary only, mirroring s07's
+    # VARIANT_MAP for these tokens, so matching never silently degrades
+    # to light normalisation alone.
+    _FALLBACK_VARIANTS = {
+        "saboot": "suboot", "sabot": "suboot", "subot": "suboot",
+        "sabut": "suboot", "fek": "fake", "feik": "fake", "feke": "fake",
+        "scriptd": "scripted", "skripted": "scripted", "lye": "liye",
+        "dramay": "drama",
+    }
+
+    def _fold_variants(text: str) -> str:  # noqa: F811
+        from .textutil import normalize_text as _light
+
+        return " ".join(
+            _FALLBACK_VARIANTS.get(tok, tok) for tok in _light(text).split()
+        )
+
+
+def _canonical(text: str) -> str:
+    """Comment/phrase text with spelling variants folded to canonical form."""
+    return _fold_variants(text or "")
+
+
+def _contains_canonical(text: str, phrase: str) -> bool:
+    """True when the canonical phrase occurs in the canonical text."""
+    n_text = _canonical(text)
+    n_phrase = _canonical(phrase)
+    return bool(n_phrase) and n_phrase in n_text
 
 ACCUSATION_PHRASES = (
     "views k liye",
@@ -29,7 +70,10 @@ ACCUSATION_PHRASES = (
 
 
 def _phrase_rate(comments: list[dict], phrase: str) -> tuple[int, float]:
-    count = sum(1 for c in comments if contains_phrase(c.get("text", ""), phrase))
+    # Variant-folded matching (task 49 fix): "saboot dikhao" counts toward
+    # the "suboot" phrase, "fek" toward "fake", and so on — the phrase
+    # label reported is still the caller's original phrase string.
+    count = sum(1 for c in comments if _contains_canonical(c.get("text", ""), phrase))
     rate = count / len(comments) if comments else 0.0
     return count, rate
 

@@ -45,10 +45,18 @@ a lead with no gate context is excluded, never admitted.
 
 ## SOP items that cannot be built exactly as written
 
-- **62 — Urdu-script text is not transliterated.** Normalization folds
-  Roman spellings only. A packet in Urdu script keeps its own tokens and
-  will not merge with its Roman-Urdu twin unless an upstream step
-  supplies a Roman form (that step belongs to the Gemini Web batch).
+- **62 — closed 2026-12-06 (transliteration built).** `normalize.py`
+  now converts Urdu-script and Devanagari tokens to Roman before the
+  variant fold: a whole-token word map for the known vocabulary
+  (ثبوت -> suboot, چاہیے -> chahiye, فیک -> fake, ...) plus
+  character-level maps as fallback, and `_` is a separator so
+  handle-style and display-style names merge. Remaining boundary: the
+  character maps are approximate for words outside the known
+  vocabulary (Urdu script does not write short vowels; Devanagari
+  conjuncts beyond the table fall back to base consonants). Libraries
+  evaluated and rejected: indic-transliteration (no Urdu scheme;
+  Devanagari output needs the same fold anyway) and transliterate (no
+  Urdu/Hindi pack).
 - **63 — transcript overlap needs captured text.** Overlap is token
   Jaccard on the text the sweep captured (titles/captions/transcripts
   when present). A re-upload with no captured text scores 0 and will

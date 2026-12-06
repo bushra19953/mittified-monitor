@@ -122,7 +122,56 @@ def decide(
     state = read_triage_state(base)
     state[lead_id] = {"action": action, "decided_at": decision.decided_at}
     _atomic_write_json(_state_path(base), state)
+
+    # Task 93 — the filter adapts on the click itself, not on a later
+    # batch: fold this decision into the scoring weights now (Cover
+    # lifts the lead's platform/entity/temperature weights, Kill drops
+    # them) and ledger the decision id so run_learning_stage never
+    # applies the same click twice. A missing lead record (decision
+    # without a lead on file) or any learning failure must never fail
+    # the click itself — the decision above is already saved, and the
+    # learning stage will pick the row up on its next pass.
+    _apply_decision_to_weights(base, lead_id, decision)
     return decision
+
+
+def _apply_decision_to_weights(base: str | None, lead_id: str,
+                               decision: TriageDecision) -> dict:
+    """Fold one recorded decision into ``weights.json`` (task 93).
+
+    Returns the per-feature {feature: (old, new)} changes, or {} when
+    the lead is not on file / learning is unavailable. Never raises.
+    """
+    try:
+        from s10_learning.learning import (
+            Weights,
+            is_decision_applied,
+            mark_decision_applied,
+        )
+        from mittified_monitor.core.models import Lead, from_dict
+    except Exception:
+        return {}
+    try:
+        if is_decision_applied(base or data_dir(), decision.decision_id):
+            return {}
+        lead = None
+        for record in JsonlStore("leads", base=base).read_all():
+            if not isinstance(record, dict):
+                continue
+            try:
+                candidate = from_dict(Lead, record)
+            except TypeError:
+                continue
+            if candidate.lead_id == lead_id:
+                lead = candidate  # last record wins (append-only store)
+        if lead is None:
+            return {}
+        weights = Weights(path=os.path.join(base or data_dir(), "weights.json"))
+        changes = weights.apply_decision(lead, decision)
+        mark_decision_applied(base or data_dir(), decision.decision_id)
+        return changes
+    except Exception:
+        return {}
 
 
 def decided_action(base: str | None, lead_id: str) -> str | None:

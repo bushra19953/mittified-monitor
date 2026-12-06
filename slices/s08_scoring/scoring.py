@@ -25,7 +25,6 @@ from pathlib import Path
 
 from mittified_monitor.core.models import (
     AssetPacket,
-    Cluster,
     Lead,
     data_dir,
     from_dict,
@@ -350,24 +349,90 @@ def _latest_rows(store: JsonlStore, key: str) -> dict[str, dict]:
     return rows
 
 
+def _lead_id_for_cluster_id(cluster_id: str) -> str:
+    """Lead id the gates stage writes for a cluster id (FIX 7).
+
+    ``run_gates_stage`` writes ``lead_id = f"lead-{cluster_id}"`` — so a
+    bare cluster id (``cluster-001``) maps to ``lead-cluster-001``. A
+    cluster id that already carries the ``lead-`` prefix (the legacy
+    fixture convention, where cluster_id == lead_id) maps to itself.
+    """
+    cluster_id = str(cluster_id or "")
+    return cluster_id if cluster_id.startswith("lead-") else f"lead-{cluster_id}"
+
+
+def _resolve_lead_packets(base: str) -> dict[str, list[str]]:
+    """Map lead_id -> packet_ids, in resolution order (FIX 7).
+
+    1. ``clusters.jsonl`` when present — rows
+       ``{"cluster_id", "lead_id", "packet_ids"}``. The row's ``lead_id``
+       wins when present, else it is derived from ``cluster_id``. Each
+       mapping is registered under BOTH the lead_id and the cluster_id,
+       so the legacy convention (cluster_id == lead_id) keeps working.
+    2. ``gated_stories.jsonl`` audit rows (``cluster_id`` + ``packet_ids``
+       + ``lead_id``) — fills any lead ``clusters.jsonl`` did not cover.
+       A later source never overwrites an earlier one for the same lead,
+       so the cluster mapping always wins where it exists.
+
+    Only the mapping is resolved here; the actual packets are read from
+    ``packets.jsonl`` by packet_id in :func:`_packets_for_lead`.
+    """
+    lead_packets: dict[str, list[str]] = {}
+
+    def _register(lead_id: str, cluster_id: str, packet_ids) -> None:
+        ids = [str(p) for p in (packet_ids or []) if p]
+        for key in {lead_id, cluster_id}:
+            if key and key not in lead_packets:
+                lead_packets[key] = list(ids)
+
+    for record in JsonlStore("clusters", base=base).read_all():
+        if not isinstance(record, dict):
+            continue
+        cluster_id = str(record.get("cluster_id") or "")
+        if not cluster_id:
+            continue
+        lead_id = str(record.get("lead_id") or "") or _lead_id_for_cluster_id(
+            cluster_id
+        )
+        _register(lead_id, cluster_id, record.get("packet_ids"))
+
+    for record in JsonlStore("gated_stories", base=base).read_all():
+        if not isinstance(record, dict):
+            continue
+        cluster_id = str(record.get("cluster_id") or "")
+        if not cluster_id:
+            continue
+        lead_id = str(record.get("lead_id") or "") or _lead_id_for_cluster_id(
+            cluster_id
+        )
+        _register(lead_id, cluster_id, record.get("packet_ids"))
+
+    return lead_packets
+
+
 def _packets_for_lead(
     lead: Lead,
     packets_by_id: dict[str, AssetPacket],
-    cluster_packets: dict[str, list[str]],
+    lead_packets: dict[str, list[str]],
 ) -> list[AssetPacket]:
     """Packets belonging to one lead.
 
     Linkage, in order (core Lead carries no packet list, so the stage
     derives it — never invents it):
-    1. ``clusters.jsonl``: a cluster whose ``cluster_id`` equals the
-       lead's ``lead_id`` (the gates stage admits one lead per cluster).
+    1. The cluster mapping resolved by :func:`_resolve_lead_packets`:
+       ``clusters.jsonl`` first, then ``gated_stories.jsonl`` audit rows
+       for any lead the cluster file did not cover. Looked up by the
+       lead's ``lead_id`` — the old code keyed this map by
+       ``cluster_id`` while looking it up by ``lead_id``, so with the
+       gates stage's ``lead-<cluster_id>`` ids every lookup missed and
+       every admitted lead scored 0.0 on an empty packet set (FIX 7).
     2. Fallback, entity overlap: packets whose ``metrics["entities"]``
        or ``creator_handle`` matches one of the lead's entities
        (case-insensitive). A lead with no cluster and no matching
        packet scores with an empty packet set and is flagged for
        human reading — never silently attached to unrelated packets.
     """
-    ids = cluster_packets.get(lead.lead_id)
+    ids = lead_packets.get(lead.lead_id)
     if ids:
         return [packets_by_id[i] for i in ids if i in packets_by_id]
     entities = {str(e).strip().lower() for e in (lead.entities or []) if str(e).strip()}
@@ -459,8 +524,9 @@ def run_scoring_stage(
     """Stage 4: score every admissible lead, export Gemini Web batches.
 
     Reads ``leads.jsonl`` / ``packets.jsonl`` (and ``clusters.jsonl``
-    when present) from ``base`` (default ``mittified_monitor.core``
-    ``data_dir()``), scores each lead that is not quarantined/blocked
+    when present, else the ``gated_stories.jsonl`` audit rows — see
+    :func:`_resolve_lead_packets`) from ``base`` (default
+    ``mittified_monitor.core`` ``data_dir()``), scores each lead that is not quarantined/blocked
     with :func:`apply_to_lead`, stamps its task-80 missing-evidence
     flags, and appends the updated Lead row back to ``leads.jsonl``
     (append-only store: appending an updated row is the established
@@ -509,15 +575,7 @@ def run_scoring_stage(
         except TypeError:
             continue
 
-    cluster_packets: dict[str, list[str]] = {}
-    for record in JsonlStore("clusters", base=base).read_all():
-        if not isinstance(record, dict):
-            continue
-        try:
-            cluster = from_dict(Cluster, record)
-        except TypeError:
-            continue
-        cluster_packets[cluster.cluster_id] = list(cluster.packet_ids or [])
+    cluster_packets = _resolve_lead_packets(base)
 
     lead_store = JsonlStore("leads", base=base)
     leads_scored = 0
