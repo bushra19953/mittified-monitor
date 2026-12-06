@@ -34,11 +34,14 @@ from stories import (
     InstagramStoriesAdapter,
     _RealStoriesLoader,
     _decode_story_id,
+    _profile_id_from_page,
     build_facebook_stories_adapters,
     build_instagram_stories_adapters,
     extract_facebook_story_bucket,
     facebook_storyitem_to_packet,
+    legacy_reels_to_stories,
     mobile_reels_to_stories,
+    polaris_reels_to_stories,
     storyitem_to_packet,
 )
 
@@ -747,3 +750,364 @@ def test_builders_pass_session_state_through(tmp_path):
     ig_anon = build_instagram_stories_adapters(
         FakeConfig({("mirrors", "instagram"): "mittified"}))
     assert ig_anon[0].session_mode == "anonymous"
+
+
+# --- stories fallback chain (2026-12-06) -----------------------------
+#
+# Adopted from the open-source instantgram bookmarklet (PR #55):
+# an empty reels_media answer is not an answer — it falls through
+# to the web app's own GraphQL story query, then to the legacy
+# query_hash reel query. Fixtures mirror the captured shapes only;
+# the live endpoints were probed the same day (reels_media status
+# ok, lsd/dtsg tokens present on the session home page,
+# web_profile_info 429 / topsearch 404 under the current throttle,
+# so live proof of the chain itself waits for the next sweep).
+
+_POLARIS_FIXTURE = {
+    "data": {"xdt_api__v1__feed__reels_media": {"reels_media": [
+        {"user": {"pk": "111"}, "items": [
+            {"id": "444555666777888_111", "taken_at": 1765000000,
+             "expiring_at": 1765086400, "media_type": 1,
+             "caption": {"text": "polaris story"}},
+        ]},
+    ]}},
+}
+
+_LEGACY_FIXTURE = {
+    "data": {"reels_media": [
+        {"user": {"pk": "111"}, "items": [
+            {"id": "555666777888999", "taken_at_timestamp": 1765000000,
+             "is_video": True, "display_resources": [
+                 {"src": "https://example.invalid/pic.jpg"}],
+             "video_resources": [
+                 {"src": "https://example.invalid/vid.mp4"}]},
+        ]},
+    ]},
+}
+
+_EMPTY_REELS = {"reels": {}, "status": "ok"}
+
+_HOME_HTML_WITH_TOKENS = (
+    '<html><script type="application/json">'
+    '"LSD",[],{"token":"lsd-fixture"}'
+    '</script><script type="application/json">'
+    '"DTSGInitialData",[],{"token":"dtsg-fixture"}'
+    '</script></html>')
+
+_PROFILE_PAGE_HTML = (
+    '<html><script type="application/json">'
+    '{"page_logging":{"name":"ProfilePage","params":'
+    '{"username":"somehandle","profile_id":"555"}}}'
+    '</script></html>')
+
+_LOGIN_SHELL_HTML = (
+    '<html><script type="application/json">'
+    '{"page_logging":{"name":"httpErrorPage","params":{}},'
+    '"page_type":"LOGIN"}'
+    '</script></html>')
+
+
+def test_polaris_reels_to_stories_maps_items():
+    stories = polaris_reels_to_stories(_POLARIS_FIXTURE)
+    assert len(stories) == 1
+    items = list(stories[0].get_items())
+    assert len(items) == 1
+    assert items[0].mediaid == "444555666777888"
+    assert items[0].caption == "polaris story"
+    assert items[0].is_video is False
+
+
+def test_polaris_reels_to_stories_empty_and_malformed():
+    assert polaris_reels_to_stories({}) == []
+    assert polaris_reels_to_stories({"data": {}}) == []
+    assert polaris_reels_to_stories(
+        {"data": {"xdt_api__v1__feed__reels_media": {
+            "reels_media": []}}}) == []
+    assert polaris_reels_to_stories(
+        {"data": {"xdt_api__v1__feed__reels_media": None}}) == []
+
+
+def test_legacy_reels_to_stories_normalizes_web_items():
+    stories = legacy_reels_to_stories(_LEGACY_FIXTURE)
+    assert len(stories) == 1
+    items = list(stories[0].get_items())
+    assert len(items) == 1
+    assert items[0].mediaid == "555666777888999"
+    assert items[0].is_video is True
+    assert items[0].date_utc == datetime.fromtimestamp(
+        1765000000, tz=timezone.utc)
+
+
+def test_legacy_reels_to_stories_empty_and_malformed():
+    assert legacy_reels_to_stories({}) == []
+    assert legacy_reels_to_stories({"data": {}}) == []
+    assert legacy_reels_to_stories(
+        {"data": {"reels_media": [{"items": [{"id": ""}]}]}}) == []
+
+
+def test_profile_id_from_page_reads_route_only():
+    assert _profile_id_from_page(_PROFILE_PAGE_HTML) == "555"
+    assert _profile_id_from_page(_LOGIN_SHELL_HTML) is None
+    # A bare "id" field is the VIEWER, never the route target.
+    assert _profile_id_from_page(
+        '{"viewer":{"id":"71962570807"}}') is None
+    assert _profile_id_from_page("") is None
+
+
+class FakeChainResponse:
+    def __init__(self, status_code=200, payload=None, text="",
+                 bad_json=False):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+        self._bad_json = bad_json
+
+    def json(self):
+        if self._bad_json:
+            raise ValueError("No JSON object could be decoded")
+        return self._payload
+
+
+class FakeChainSession:
+    """Routes get/post by URL substring; records every call."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def _route(self, url):
+        for needle, resp in self.routes:
+            if needle in url:
+                return resp
+        raise AssertionError(f"unexpected URL: {url}")
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append({"method": "GET", "url": url,
+                           "params": params, "headers": headers})
+        return self._route(url)
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        self.calls.append({"method": "POST", "url": url,
+                           "data": data, "headers": headers})
+        return self._route(url)
+
+
+def _chain_loader(tmp_path, routes, username="fixture-handle",
+                  cookies=None):
+    """Real _RealStoriesLoader, session applied, transport faked."""
+    data = {
+        "cookies": [
+            {"name": "sessionid", "value": "fixture-sessionid",
+             "domain": ".instagram.com", "path": "/",
+             "expires": -1, "secure": True, "httpOnly": True},
+        ],
+        "origins": [],
+        "username": username,
+    }
+    for name, value in (cookies or {}).items():
+        data["cookies"].append(
+            {"name": name, "value": value, "domain": ".instagram.com",
+             "path": "/", "expires": -1, "secure": True,
+             "httpOnly": False})
+    path = tmp_path / "storage_state.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    state = load_session_state(str(path))
+    real = _RealStoriesLoader(InstaloaderLoader(), session_state=state)
+    assert real.apply_session() >= 1
+    fake = FakeChainSession(routes)
+    real._instaloader.context._session = fake
+    return real, fake
+
+
+def _chain_routes(polaris=None, legacy=None, tokens=True):
+    routes = [
+        ("feed/reels_media",
+         FakeChainResponse(200, _EMPTY_REELS)),
+        ("instagram.com/api/graphql",
+         FakeChainResponse(200, polaris)),
+        ("graphql/query",
+         FakeChainResponse(200, legacy)),
+        ("instagram.com/",
+         FakeChainResponse(
+             200, None,
+             text=_HOME_HTML_WITH_TOKENS if tokens else "<html></html>")),
+    ]
+    return routes
+
+
+def test_get_stories_falls_back_to_polaris_when_reels_empty(tmp_path):
+    real, fake = _chain_loader(
+        tmp_path, _chain_routes(polaris=_POLARIS_FIXTURE),
+        cookies={"csrftoken": "csrf-fixture"})
+    stories = list(real.get_stories([111]))
+    assert len(stories) == 1
+    items = list(stories[0].get_items())
+    assert len(items) == 1
+    assert items[0].mediaid == "444555666777888"
+    posts = [c for c in fake.calls if c["method"] == "POST"]
+    assert len(posts) == 1
+    assert posts[0]["url"] == "https://www.instagram.com/api/graphql"
+    assert posts[0]["data"]["doc_id"] == "28449850404637481"
+    assert posts[0]["data"]["fb_api_req_friendly_name"] == (
+        "PolarisStoriesV3ReelPageStandaloneQuery")
+    variables = json.loads(posts[0]["data"]["variables"])
+    assert variables["reel_ids_arr"] == ["111"]
+    assert variables["media_id"] is None
+    assert posts[0]["headers"]["X-FB-LSD"] == "lsd-fixture"
+    assert posts[0]["headers"]["X-CSRFToken"] == "csrf-fixture"
+    assert posts[0]["headers"]["X-IG-App-ID"] == "936619743392459"
+    # The legacy step never ran: Polaris answered.
+    assert not any("graphql/query" in c["url"] for c in fake.calls)
+
+
+def test_get_stories_falls_back_to_legacy_when_polaris_empty(tmp_path):
+    real, fake = _chain_loader(
+        tmp_path,
+        _chain_routes(
+            polaris={"data": {"xdt_api__v1__feed__reels_media": {
+                "reels_media": []}}},
+            legacy=_LEGACY_FIXTURE),
+        cookies={"csrftoken": "csrf-fixture"})
+    stories = list(real.get_stories([111]))
+    assert len(stories) == 1
+    items = list(stories[0].get_items())
+    assert items[0].mediaid == "555666777888999"
+    legacy_calls = [c for c in fake.calls
+                    if "graphql/query" in c["url"]]
+    assert len(legacy_calls) == 1
+    assert "303a4ae99711322310f25250d988f3b7" in legacy_calls[0]["url"]
+
+
+def test_get_stories_empty_after_all_fallbacks(tmp_path):
+    real, _fake = _chain_loader(
+        tmp_path,
+        _chain_routes(
+            polaris={"data": {"xdt_api__v1__feed__reels_media": {
+                "reels_media": []}}},
+            legacy={"data": {"reels_media": []}}),
+        cookies={"csrftoken": "csrf-fixture"})
+    assert list(real.get_stories([111])) == []
+    assert real._fallback_notes == [
+        "reels_media empty", "polaris empty/unavailable",
+        "legacy empty/unavailable"]
+
+
+def test_get_stories_polaris_skipped_without_tokens(tmp_path):
+    real, fake = _chain_loader(
+        tmp_path, _chain_routes(polaris=_POLARIS_FIXTURE, tokens=False),
+        cookies={"csrftoken": "csrf-fixture"})
+    # Polaris has items in the fixture but no tokens were found,
+    # so no POST happens and the empty legacy answer stands.
+    assert list(real.get_stories([111])) == []
+    assert not any(c["method"] == "POST" for c in fake.calls)
+    assert "polaris skipped: no tokens" in real._fallback_notes
+
+
+def test_get_stories_polaris_html_shell_falls_through(tmp_path):
+    routes = _chain_routes(legacy=_LEGACY_FIXTURE)
+    routes[1] = ("instagram.com/api/graphql",
+                 FakeChainResponse(200, None, bad_json=True))
+    real, _fake = _chain_loader(
+        tmp_path, routes, cookies={"csrftoken": "csrf-fixture"})
+    stories = list(real.get_stories([111]))
+    assert len(stories) == 1
+    assert list(stories[0].get_items())[0].mediaid == "555666777888999"
+    assert "polaris returned non-JSON (app shell)" in (
+        real._fallback_notes)
+
+
+class _RaisingBase:
+    def __init__(self, exc):
+        self._exc = exc
+
+    def profile(self, username):
+        raise self._exc
+
+
+def _profile_loader(tmp_path, routes, username="fixture-handle",
+                    cookies=None):
+    data = {
+        "cookies": [
+            {"name": "sessionid", "value": "fixture-sessionid",
+             "domain": ".instagram.com", "path": "/",
+             "expires": -1, "secure": True, "httpOnly": True},
+        ],
+        "origins": [],
+        "username": username,
+    }
+    for name, value in (cookies or {}).items():
+        data["cookies"].append(
+            {"name": name, "value": value, "domain": ".instagram.com",
+             "path": "/", "expires": -1, "secure": True,
+             "httpOnly": False})
+    path = tmp_path / "storage_state.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    state = load_session_state(str(path))
+    real = _RealStoriesLoader(
+        _RaisingBase(ConnectionException("profile blocked")),
+        session_state=state)
+    assert real.apply_session() >= 1
+    fake = FakeChainSession(routes)
+    real._instaloader.context._session = fake
+    return real, fake
+
+
+def test_profile_falls_back_to_session_page_route(tmp_path):
+    real, fake = _profile_loader(tmp_path, [
+        ("instagram.com/somehandle/",
+         FakeChainResponse(200, None, text=_PROFILE_PAGE_HTML)),
+    ])
+    profile = real.profile("somehandle")
+    assert profile.userid == "555"
+    assert profile.is_private is False
+    assert fake.calls[0]["url"] == (
+        "https://www.instagram.com/somehandle/")
+
+
+def test_profile_falls_back_to_web_profile_info(tmp_path):
+    real, _fake = _profile_loader(tmp_path, [
+        ("instagram.com/somehandle/",
+         FakeChainResponse(200, None, text=_LOGIN_SHELL_HTML)),
+        ("web_profile_info",
+         FakeChainResponse(200, {"data": {"user": {
+             "id": "777", "username": "somehandle",
+             "is_private": True}}})),
+    ])
+    profile = real.profile("somehandle")
+    assert profile.userid == "777"
+    assert profile.is_private is True
+
+
+def test_profile_rejects_session_own_uid_for_other_handle(tmp_path):
+    # The page carries only the viewer's own id for another
+    # handle: the guard must skip it and keep falling through.
+    own_uid_html = (
+        '<html><script type="application/json">'
+        '{"page_logging":{"name":"ProfilePage","params":'
+        '{"username":"other","profile_id":"999"}}}'
+        '</script></html>')
+    real, _fake = _profile_loader(
+        tmp_path, [
+            ("instagram.com/other/",
+             FakeChainResponse(200, None, text=own_uid_html)),
+            ("web_profile_info",
+             FakeChainResponse(200, {"data": {"user": {
+                 "id": "555", "username": "other",
+                 "is_private": False}}})),
+        ],
+        cookies={"ds_user_id": "999"})
+    profile = real.profile("other")
+    assert profile.userid == "555"
+
+
+def test_profile_re_raises_when_all_resolution_fails(tmp_path):
+    real, _fake = _profile_loader(tmp_path, [
+        ("instagram.com/somehandle/",
+         FakeChainResponse(200, None, text=_LOGIN_SHELL_HTML)),
+        ("web_profile_info",
+         FakeChainResponse(429, None)),
+        ("topsearch",
+         FakeChainResponse(200, {"users": []})),
+    ])
+    with pytest.raises(ConnectionException, match="profile blocked"):
+        real.profile("somehandle")

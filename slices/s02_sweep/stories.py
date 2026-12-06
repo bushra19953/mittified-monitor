@@ -184,6 +184,7 @@ import hashlib
 import json
 import re
 import time
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
 from mittified_monitor.core.models import AssetPacket, utcnow
@@ -260,14 +261,46 @@ def _packet_id_for(platform: str, media_id: str) -> str:
 # call raises ConnectionException. The mobile
 # ``i.instagram.com/api/v1/feed/reels_media/`` endpoint answers real
 # JSON with the same session (verified live 2026-12-06: status ok),
-# so the session path uses it instead. The anonymous path still goes
-# through instaloader and raises LoginRequiredException, unchanged.
+# so the session path uses it first. An empty mobile answer is NOT
+# proof of no live stories (the endpoint answers {"reels": {},
+# "status": "ok"} for some sessions even when stories are live —
+# instantgram PR #55, captured 2026-10-17), so an empty answer falls
+# through to the web app's own GraphQL story query
+# (PolarisStoriesV3ReelPageStandaloneQuery) and then to the legacy
+# query_hash reel query. The anonymous path still goes through
+# instaloader and raises LoginRequiredException, unchanged.
 
 _MOBILE_APP_ID = "124024574287414"
 _MOBILE_USER_AGENT = (
     "Instagram 320.0.0.0.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X; "
     "en_US; en-US; scale=3.00; 1170x2532; 123456789) AppleWebKit/420+")
 _MOBILE_REELS_URL = "https://i.instagram.com/api/v1/feed/reels_media/"
+
+# Fallback chain for the session stories path (2026-12-06, adopted
+# from the open-source instantgram bookmarklet,
+# saschaheim/instantgram PR #55, merged 2026-10-24 — read as
+# reference only, logic re-implemented here): the mobile reels_media
+# endpoint now answers {"reels": {}, "status": "ok"} for some
+# sessions even when stories are live, so an empty answer falls
+# through to the web app's own GraphQL story query, then to
+# instaloader's legacy query. The doc_id / query_hash are pinned
+# by Instagram and may need updating when it rotates them.
+_WEB_APP_ID = "936619743392459"
+_WEB_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_GRAPHQL_URL = "https://www.instagram.com/api/graphql"
+_STORY_DOC_ID = "28449850404637481"
+_STORY_DOC_NAME = "PolarisStoriesV3ReelPageStandaloneQuery"
+_LEGACY_STORY_QUERY_HASH = "303a4ae99711322310f25250d988f3b7"
+_LEGACY_GRAPHQL_URL = "https://www.instagram.com/graphql/query/"
+_WEB_PROFILE_INFO_URL = (
+    "https://www.instagram.com/api/v1/users/web_profile_info/")
+_TOPSEARCH_URL = "https://www.instagram.com/web/search/topsearch/"
+_LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
+_DTSG_RE = re.compile(r'"DTSGInitialData",\[\],\{"token":"([^"]+)"')
+_PAGE_LOGGING_RE = re.compile(
+    r'"page_logging".{0,400}?"profile_id"\s*:\s*"?(\d+)"?')
 
 
 class _MobileStoryItem:
@@ -333,6 +366,102 @@ def mobile_reels_to_stories(data: dict) -> list[_MobileStory]:
         if items:
             stories.append(_MobileStory(items))
     return stories
+
+
+def polaris_reels_to_stories(data: dict) -> list[_MobileStory]:
+    """PolarisStoriesV3ReelPageStandaloneQuery response -> stories.
+
+    The web query answers under
+    ``data.xdt_api__v1__feed__reels_media.reels_media`` (a list);
+    its items are already mobile-shaped, so they map through
+    :class:`_MobileStoryItem` unchanged. Empty / malformed -> [].
+    """
+    stories: list[_MobileStory] = []
+    if not isinstance(data, dict):
+        return stories
+    reel_block = (data.get("data") or {}).get(
+        "xdt_api__v1__feed__reels_media") or {}
+    reels = reel_block.get("reels_media") or []
+    if not isinstance(reels, list):
+        return stories
+    for reel in reels:
+        items = []
+        for raw in (reel or {}).get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = _MobileStoryItem(raw)
+            if item.mediaid:
+                items.append(item)
+        if items:
+            stories.append(_MobileStory(items))
+    return stories
+
+
+def legacy_reels_to_stories(data: dict) -> list[_MobileStory]:
+    """Legacy ``graphql/query`` reels_media response -> stories.
+
+    Web-shaped items (``owner`` instead of ``user``,
+    ``display_resources`` / ``video_resources`` instead of
+    ``image_versions2`` / ``video_versions``,
+    ``taken_at_timestamp`` / ``is_video`` instead of
+    ``taken_at`` / ``media_type``) are normalized to the mobile
+    shape :class:`_MobileStoryItem` reads. Empty / malformed -> [].
+    """
+    stories: list[_MobileStory] = []
+    if not isinstance(data, dict):
+        return stories
+    reels = (data.get("data") or {}).get("reels_media") or []
+    if not isinstance(reels, list):
+        return stories
+    for reel in reels:
+        items = []
+        for raw in (reel or {}).get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            media_type = raw.get("media_type")
+            if media_type is None:
+                media_type = 2 if raw.get("is_video") else 1
+            item = _MobileStoryItem({
+                "id": raw.get("id"),
+                "taken_at": raw.get("taken_at")
+                or raw.get("taken_at_timestamp"),
+                "expiring_at": raw.get("expiring_at")
+                or raw.get("expiring_at_timestamp"),
+                "media_type": media_type,
+                "caption": raw.get("caption"),
+            })
+            if item.mediaid:
+                items.append(item)
+        if items:
+            stories.append(_MobileStory(items))
+    return stories
+
+
+def _profile_id_from_page(html: str) -> str | None:
+    """Userid from a session-fetched profile page's route block.
+
+    The page's ``page_logging`` route carries
+    ``params.profile_id`` for the profile being viewed. Returns
+    None when the page carries no route (the login-walled shell
+    has ``page_logging.params`` empty). Only the route's id is
+    read — never a bare ``"id"`` field, which on a session page
+    is the VIEWER's own id and would resolve every handle to the
+    session account (caught live 2026-12-06).
+    """
+    match = _PAGE_LOGGING_RE.search(html or "")
+    return match.group(1) if match else None
+
+
+class _ResolvedProfile:
+    """Light profile from a session fallback: userid + is_private.
+
+    Carries exactly the attributes the adapter reads from an
+    instaloader Profile (``userid``, ``is_private``).
+    """
+
+    def __init__(self, userid, is_private=False):
+        self.userid = userid
+        self.is_private = bool(is_private)
 
 
 def _iso(value) -> str:
@@ -585,9 +714,36 @@ class _RealStoriesLoader:
         self._instaloader = None
         self._session_state = session_state
         self._session_applied = False
+        # (lsd, dtsg) page tokens for the Polaris POST, fetched
+        # lazily from the session home page and cached; cleared
+        # when a Polaris call comes back unusable (tokens rotate).
+        self._page_tokens = None
+        # Why the last get_stories() call fell through each step;
+        # reset per call, read by the sweep log, never an error.
+        self._fallback_notes = []
 
     def profile(self, username: str):
-        return self._base.profile(username)
+        """instaloader profile, with session fallbacks.
+
+        instaloader's profile fetch is the step the current
+        Instagram throttle breaks first (AbortDownload /
+        LoginRequired while the session itself is alive). When it
+        raises and a session is applied, resolve the userid from
+        the session's own surfaces instead (profile-page route,
+        web_profile_info, topsearch, in that order); the original
+        exception propagates when every fallback fails, so the
+        adapter sees the same failure mode as before.
+        """
+        try:
+            return self._base.profile(username)
+        except Exception:
+            if not self._session_applied:
+                raise
+            resolved = self._resolve_userid(username)
+            if resolved is None:
+                raise
+            userid, is_private = resolved
+            return _ResolvedProfile(userid, is_private)
 
     def _ensure_instaloader(self):
         import instaloader
@@ -691,13 +847,264 @@ class _RealStoriesLoader:
                 f"reels_media status={data.get('status')}: {msg}")
         return mobile_reels_to_stories(data)
 
+    def _session_uid(self):
+        """The session account's own userid (ds_user_id cookie)."""
+        if self._session_state is None:
+            return None
+        for cookie in self._session_state.cookies:
+            if cookie.name == "ds_user_id" and cookie.value:
+                return str(cookie.value)
+        return None
+
+    def _web_headers(self) -> dict:
+        """Browser headers for the www.instagram.com endpoints."""
+        return {
+            "User-Agent": _WEB_USER_AGENT,
+            "Accept": "*/*",
+            "X-IG-App-ID": _WEB_APP_ID,
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": "https://www.instagram.com/",
+        }
+
+    def _csrf_token(self):
+        if self._session_state is None:
+            return None
+        for cookie in self._session_state.cookies:
+            if cookie.name == "csrftoken" and cookie.value:
+                return str(cookie.value)
+        return None
+
+    def _fetch_page_tokens(self):
+        """(lsd, dtsg) from the session home page, cached.
+
+        The Polaris POST needs both tokens (they live in the
+        page's embedded JSON; proven present live 2026-12-06).
+        Returns (None, None) when the page cannot be read or
+        carries no tokens — the caller skips Polaris, never raises.
+        """
+        if self._page_tokens is not None:
+            return self._page_tokens
+        lsd = dtsg = None
+        try:
+            session = self._ensure_instaloader().context._session
+            resp = session.get(
+                "https://www.instagram.com/",
+                headers={"User-Agent": _WEB_USER_AGENT,
+                         "Accept": "text/html"}, timeout=20)
+            html = getattr(resp, "text", "") or ""
+            lsd_match = _LSD_RE.search(html)
+            dtsg_match = _DTSG_RE.search(html)
+            lsd = lsd_match.group(1) if lsd_match else None
+            dtsg = dtsg_match.group(1) if dtsg_match else None
+        except Exception:
+            lsd = dtsg = None
+        self._page_tokens = (lsd, dtsg)
+        return self._page_tokens
+
+    def _fetch_polaris_stories(self, userids):
+        """Stories via the web app's own GraphQL story query.
+
+        POSTs PolarisStoriesV3ReelPageStandaloneQuery (doc_id
+        pinned, see module constants) with the page tokens. A
+        well-formed empty answer is [] — the next fallback runs.
+        A non-JSON answer (the HTML shell) is a step failure, also
+        [] with a note. Only a 429 (halt) or a 401/403 login
+        refusal raises, like the mobile step.
+        """
+        from instaloader import (LoginRequiredException,
+                                 TooManyRequestsException)
+
+        lsd, dtsg = self._fetch_page_tokens()
+        csrf = self._csrf_token()
+        if not lsd or not dtsg or not csrf:
+            self._fallback_notes.append("polaris skipped: no tokens")
+            return []
+        variables = json.dumps({
+            "media_id": None,
+            "reel_ids_arr": [str(u) for u in userids],
+            "__relay_internal__pv__"
+            "PolarisCommunityNoteStoriesLabelEnabledrelayprovider": True,
+        })
+        body = {
+            "doc_id": _STORY_DOC_ID,
+            "variables": variables,
+            "lsd": lsd,
+            "fb_dtsg": dtsg,
+            "server_timestamps": "true",
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": _STORY_DOC_NAME,
+        }
+        headers = dict(self._web_headers())
+        headers.update({
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-CSRFToken": csrf,
+            "X-FB-Friendly-Name": _STORY_DOC_NAME,
+            "X-FB-LSD": lsd,
+            "Origin": "https://www.instagram.com",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        })
+        session = self._ensure_instaloader().context._session
+        try:
+            resp = session.post(
+                _GRAPHQL_URL, data=body, headers=headers, timeout=20)
+        except Exception as exc:
+            self._fallback_notes.append(
+                f"polaris request failed: {type(exc).__name__}")
+            return []
+        if resp.status_code == 429:
+            raise TooManyRequestsException("polaris HTTP 429")
+        if resp.status_code in (401, 403):
+            raise LoginRequiredException(
+                f"polaris HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except Exception:
+            self._page_tokens = None
+            self._fallback_notes.append(
+                "polaris returned non-JSON (app shell)")
+            return []
+        if not isinstance(data, dict):
+            self._fallback_notes.append("polaris malformed response")
+            return []
+        return polaris_reels_to_stories(data)
+
+    def _fetch_legacy_stories(self, userids):
+        """Stories via instaloader's legacy graphql/query reel query.
+
+        Last resort: the same query_hash instaloader's get_stories
+        uses. From this VM the endpoint returns the HTML shell, so
+        this step usually fails soft (note + []); it is kept
+        because it costs one request and works when Instagram
+        serves the endpoint again.
+        """
+        from instaloader import (LoginRequiredException,
+                                 TooManyRequestsException)
+
+        variables = json.dumps({
+            "reel_ids": [str(u) for u in userids],
+            "precomposed_overlay": False,
+        })
+        url = (_LEGACY_GRAPHQL_URL
+               + "?query_hash=" + _LEGACY_STORY_QUERY_HASH
+               + "&variables=" + quote(variables))
+        session = self._ensure_instaloader().context._session
+        try:
+            resp = session.get(
+                url, headers=self._web_headers(), timeout=20)
+        except Exception as exc:
+            self._fallback_notes.append(
+                f"legacy request failed: {type(exc).__name__}")
+            return []
+        if resp.status_code == 429:
+            raise TooManyRequestsException("legacy HTTP 429")
+        if resp.status_code in (401, 403):
+            raise LoginRequiredException(
+                f"legacy HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except Exception:
+            self._fallback_notes.append(
+                "legacy returned non-JSON (app shell)")
+            return []
+        if not isinstance(data, dict):
+            self._fallback_notes.append("legacy malformed response")
+            return []
+        return legacy_reels_to_stories(data)
+
+    def _resolve_userid(self, username: str):
+        """handle -> (userid, is_private) from session surfaces.
+
+        Order (instantgram's resolveProfile, adapted): the
+        session profile page's route, web_profile_info, topsearch.
+        The session account's own userid is accepted only when
+        resolving the session account itself — a session page
+        carries the viewer's id in its shared data, and taking it
+        for another handle resolves every handle to the session
+        account (caught live 2026-12-06). Returns None when
+        nothing resolves; never raises.
+        """
+        session = self._ensure_instaloader().context._session
+        own_uid = self._session_uid()
+        session_name = (getattr(self._session_state, "username", None)
+                        or "").lower()
+        is_self = username.lower() == session_name
+
+        def _accept(uid):
+            uid = str(uid or "").strip()
+            if not uid:
+                return None
+            if uid == own_uid and not is_self:
+                return None
+            return uid
+
+        # 1. Session profile page route (page_logging.params).
+        try:
+            resp = session.get(
+                f"https://www.instagram.com/{username}/",
+                headers={"User-Agent": _WEB_USER_AGENT,
+                         "Accept": "text/html"}, timeout=20)
+            uid = _accept(_profile_id_from_page(
+                getattr(resp, "text", "") or ""))
+            if uid:
+                return uid, False
+        except Exception:
+            pass
+        # 2. web_profile_info.
+        try:
+            resp = session.get(
+                _WEB_PROFILE_INFO_URL, params={"username": username},
+                headers=self._web_headers(), timeout=20)
+            data = resp.json()
+            user = (data.get("data") or {}).get("user") or {}
+            uid = _accept(user.get("id"))
+            if uid:
+                return uid, bool(user.get("is_private"))
+        except Exception:
+            pass
+        # 3. topsearch, exact-username match only.
+        try:
+            resp = session.get(
+                _TOPSEARCH_URL, params={"query": username},
+                headers=self._web_headers(), timeout=20)
+            data = resp.json()
+            for entry in (data.get("users") or []):
+                user = (entry or {}).get("user") or {}
+                if (str(user.get("username") or "").lower()
+                        != username.lower()):
+                    continue
+                uid = _accept(user.get("pk"))
+                if uid:
+                    return uid, False
+        except Exception:
+            pass
+        return None
+
     def get_stories(self, userids):
         loader = self._ensure_instaloader()
         if self._session_state is not None \
                 and not self._session_applied:
             self.apply_session()
         if self._session_applied:
-            return self._fetch_mobile_stories(userids)
+            # Fallback chain (instantgram PR #55): an empty answer
+            # is not an answer — each step falls through to the
+            # next. Only a 429 or a login refusal raises; every
+            # other failure is a note and the next step runs.
+            self._fallback_notes = []
+            stories = self._fetch_mobile_stories(userids)
+            if stories:
+                return stories
+            self._fallback_notes.append("reels_media empty")
+            stories = self._fetch_polaris_stories(userids)
+            if stories:
+                return stories
+            self._fallback_notes.append("polaris empty/unavailable")
+            stories = self._fetch_legacy_stories(userids)
+            if stories:
+                return stories
+            self._fallback_notes.append("legacy empty/unavailable")
+            return []
         return loader.get_stories(userids=userids)
 
 
