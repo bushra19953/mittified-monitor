@@ -125,9 +125,15 @@ Run one sweep on demand:
 schtasks /run /tn "MittifiedMonitor\Sweeps"
 ```
 
-What the schedule does: daily from 07:00, hourly repetition **around the
-clock (24h duration — overnight coverage)**, with a 1-hour random delay —
-the Windows-native equivalent of the jittered 1–2h sweep cycle. The task
+What the schedule does: a **one-time trigger on 2026-12-07 at 07:00**
+(`TimeTrigger` — not a daily trigger), with a **1-hour random delay on
+that first run** (`RandomDelay PT1H`, so the first sweep lands
+07:00–08:00), then **hourly repetition indefinitely** (`Interval PT1H`,
+no `Duration` — no daily recurrence, no 24h window, so sweeps run
+around the clock, overnight included). Task Scheduler jitters only
+the trigger start, not each repetition, so gaps after the first run
+are a fixed 1h; the per-handle 1–2h jitter is the sweep's own
+`CycleScheduler` (task 18, 60–120 min per handle). The task
 is **hidden** (no console window flash on every run). Each run executes
 the venv python (see step 4, method B — working directory `src/`):
 

@@ -51,14 +51,16 @@ def test_scheduler_xml_parses_and_has_jittered_sweep():
     root = tree.getroot()
     assert root.tag.endswith("Task")
     assert root.find("t:RegistrationInfo/t:URI", NS).text == r"\MittifiedMonitor\Sweeps"
-    trigger = root.find("t:Triggers/t:CalendarTrigger", NS)
+    trigger = root.find("t:Triggers/t:TimeTrigger", NS)
     assert trigger is not None
     # Jittered 1-2h cycles: 1h repetition + 1h random delay.
     assert trigger.find("t:RandomDelay", NS).text == "PT1H"
     rep = trigger.find("t:Repetition", NS)
     assert rep.find("t:Interval", NS).text == "PT1H"
-    # Overnight coverage: repetition runs the full 24h, not 16h.
-    assert rep.find("t:Duration", NS).text == "PT24H"
+    # No Duration: repetition runs indefinitely (per Microsoft Learn),
+    # not a bounded 24h window. True per-run 1-2h jitter lives
+    # in-process in CycleScheduler (60-120 min per handle).
+    assert rep.find("t:Duration", NS) is None
     principal = root.find("t:Principals/t:Principal", NS)
     assert principal.find("t:LogonType", NS).text == "InteractiveToken"
     assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
@@ -189,8 +191,14 @@ def test_shipped_defaults_are_the_real_feed_list():
     # 3 YouTube mirrors since the Soomro Says feed (UCLQgDsN2g0xm2ZM1vUIEg2Q,
     # verified live 2026-12-06) joined Mittified + Khabri 2.0 in config.py.
     assert len(cfg_list(cfg, "mirrors", "youtube")) == 3
+    # 17 IG handles (second-brain starter roster, verified corpus
+    # handles, seeded 2026-12-06) — was 3 before the seed landed.
     assert cfg_list(cfg, "mirrors", "instagram") == [
-        "mittified", "duckybhai", "soomrosays"]
+        "duckybhai", "shahmeershah", "irfanjunejo", "maazsafder",
+        "maazsafderworld", "sistrology", "ikhlas.ahmed", "rajab.butt94",
+        "nadia.hussain", "shehrmaindihat", "ukhano", "rahimpardesi",
+        "badlaabrother", "ganjiswag", "syedfahad", "shahveerjafry",
+        "zulqarnainsikandar"]
     assert cfg_list(cfg, "mirrors", "reddit") == ["Pakistan", "PAK", "Karachi"]
     assert len(cfg_list(cfg, "mirrors", "podcasts")) == 3
     assert cfg_list(cfg, "mirrors", "news")[0].startswith(

@@ -15,8 +15,10 @@ Mittified Monitor Windows app. Pure Python, no network, no paid APIs.
 | 76 | `feuds.py` | Feud fingerprint (entity pair + 7-day window); names canonicalised through s07 `normalize_entity`, so handle/display variants are one feud and a handle-style reply reopens a display-style feud; muted until genuinely new proof or a direct reply |
 | 77 | `launch_card.py` | Validated core `LaunchCard`: 1 hook line, ≤3 timestamped <5s exhibits, gap angle, verbatim text |
 | 78 | `gemini_batch.py` | ≤5-item Gemini Web batch export (JSON + paste-ready Markdown); human-side only, zero OCR, zero APIs |
+| 78 | `gemini_export.py` | **BLOCKER 5 — delta exporter (export-only, never a gate)**: admitted delta survivors → ≤5-item `story` batches + one 1D Launch Card (JSON + MD) per story under `<out>/batches/` + `<out>/cards/`; Khabri 2.0 top-50 YouTube comments ranked by likes with unanswered proof/clip gaps; watermark `export_state.json` in the output dir (never the store) so re-runs export only the new delta; store-only rule — missing exhibits / timestamps / comments are named under `missing`, never invented |
 | 79 | `clip_prep.py` | Silence auto-detected with ffmpeg `silencedetect` (`auto_plan_trim` feeds detection into the trim); clutter labels still human/Gemini input; ffmpeg trim when installed, else exact command file; original never touched (sha256 checked) |
 | 80 | `evidence.py` | Explicit `[MISSING_EVIDENCE]` flags on the lead; nothing is ever guessed |
+| 25–27 | `velocity.py` | FIX 4c: first-window arrival-rate velocity measured from the packets (packets/hour in the 1st hour after the story's earliest published date) against the corpus median+MAD baseline → `(velocity_ratio, velocity_z)` fed to `derive_early_signals`, so the `_velocity_bonus` gates finally evaluate on real values; view-delta velocity is a clean optional input (`view_series_by_lead`) that supersedes the arrival proxy when a measurable series exists — no series exists yet (headless-learning worker builds it), so arrival rate alone drives the bonus today |
 | — | `scoring.py:run_scoring_stage` | **Stage 4 runner**: scores every non-quarantined lead from `leads.jsonl`/`packets.jsonl` (+ `clusters.jsonl` linkage, entity-overlap fallback), appends scored rows, exports ≤5-item Gemini Web batches for leads needing human reading under `<base>/gemini_batches/` |
 
 ## Stage-4 linkage rule
@@ -66,7 +68,12 @@ network, no real platform calls, no real personal data.
   operator runs it. This is the SOP's own engine split, not a gap.
 - Task 77's exhibit timestamps are candidate <5s windows starting at 0s;
   exact cut points need a human (or clip-prep) pass — `pick_exhibits`
-  says so in its docstring.
+  says so in its docstring. The BLOCKER 5 exporter (`gemini_export.py`)
+  deliberately does NOT use `pick_exhibits` / `build_launch_card`: those
+  require numeric trim points and the store carries none, so the exporter
+  writes `"timestamp": "missing"` on every exhibit instead of inventing
+  0.0–4.5s windows. A card whose story has no clip/reel packet has an
+  empty exhibits list and says so under `missing`.
 - Task 72's phase detection is rule-based (packet order + creator +
   evidence flags + institutional markers). It cannot semantically judge
   whether a reply is a genuine rebuttal; that judgement is Gemini Web's.

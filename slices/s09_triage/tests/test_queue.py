@@ -179,3 +179,67 @@ def test_ready_gate_excludes_low_snr_lead_with_named_reason(tmp_path, now):
     q = queue_mod.build_morning_queue(base=base, now=now)
     assert q.shortlist == []
     assert q.excluded == [("rumor-1", "signal-to-noise 0.40 < 1.0")]
+
+
+def _append_podcast_only_lead(base, *, link_packets=True):
+    """Append a podcast-only lead (all three flags stamped, score 2.0,
+    SNR 2.0) with two podcast episodes to the fixture data dir."""
+    from mittified_monitor.core.store import JsonlStore
+
+    JsonlStore("leads", base=base).append({
+        "lead_id": "lead-010",
+        "title": "Fixture podcast: two episodes on one story",
+        "entities": ["@fixture_creator_pod"],
+        "platforms": ["podcasts"],
+        "earliest_receipt_at": "2026-12-06T07:00:00+00:00",
+        "earliest_receipt_url": "https://example.invalid/ep1",
+        "score": 2.0, "signal_to_noise": 2.0, "temperature": "",
+        "status": "new",
+        "missing_evidence": [
+            "[MISSING_EVIDENCE] primary_video",
+            "[MISSING_EVIDENCE] screenshot",
+            "[MISSING_EVIDENCE] news_report",
+        ],
+        "created_at": "2026-12-06T06:00:00+00:00",
+    })
+    store = JsonlStore("packets", base=base)
+    for pid, url in (("pkt-010a", "https://example.invalid/ep1"),
+                     ("pkt-010b", "https://example.invalid/ep2")):
+        store.append({
+            "packet_id": pid, "source_url": url,
+            "captured_at": "2026-12-06T07:00:00+00:00",
+            "creator_handle": "@fixture_creator_pod",
+            "platform": "podcasts", "kind": "podcast",
+            "text": "Fixture podcast episode.", "metrics": {},
+        })
+    if link_packets:
+        JsonlStore("clusters", base=base).append({
+            "cluster_id": "cl-010", "lead_id": "lead-010",
+            "packet_ids": ["pkt-010a", "pkt-010b"],
+        })
+
+
+def test_decision2_podcast_only_lead_enters_morning_queue(data_dir, now):
+    """DECISION 2 (2026-12-06): a podcast-only lead reaches the
+    morning queue through the real queue path — the queue builder
+    passes the lead's packets to the shortlist gate, so the podcast
+    primary receipt satisfies the evidence gate."""
+    _append_podcast_only_lead(data_dir)
+    q = queue_mod.build_morning_queue(base=data_dir, now=now)
+    ids = [lead.lead_id for lead in q.shortlist]
+    assert "lead-010" in ids
+    assert ("lead-010", "") not in q.excluded
+    assert q.total_considered == 5
+
+
+def test_decision2_podcast_only_lead_blocked_without_cluster_link(data_dir, now):
+    """Without the clusters.jsonl join the queue cannot see the lead's
+    packets, so the gate falls back to its flags-only reading and
+    the podcast-only lead stays out — with a named reason, never
+    silently."""
+    _append_podcast_only_lead(data_dir, link_packets=False)
+    q = queue_mod.build_morning_queue(base=data_dir, now=now)
+    ids = [lead.lead_id for lead in q.shortlist]
+    assert "lead-010" not in ids
+    assert any(lead_id == "lead-010" and "missing evidence" in reason
+               for lead_id, reason in q.excluded)

@@ -117,3 +117,42 @@ def test_is_spillover_threshold():
     event = detect_spillover(packets, ROSTER)[0]
     assert is_spillover(event, min_surfaces=5) is True
     assert is_spillover(event, min_surfaces=6) is False
+
+
+# --- build_spillover_roster: pipeline roster hygiene ------------------------
+
+def test_build_spillover_roster_keeps_phrases_drops_junk():
+    from s05_spillover.spillover import build_spillover_roster
+
+    nodes = [
+        {"node_id": "n1", "canonical_name": "Creator Alpha"},
+        {"node_id": "n2", "canonical_name": "Rajab Butt"},
+        {"node_id": "n3", "canonical_name": "The Current"},
+        {"node_id": "n4", "canonical_name": "AI"},
+        {"node_id": "n5", "canonical_name": "YouTube"},
+        {"node_id": "n6", "canonical_name": "It"},
+        {"node_id": "n7", "canonical_name": "@No"},
+        {"node_id": "n8", "canonical_name": "Hate"},
+        {"node_id": "n9", "canonical_name": "Dawn"},
+        {"node_id": "n10", "canonical_name": "@PUBG"},
+        {"node_id": "n11", "canonical_name": "Wife"},
+        {"node_id": "n12", "canonical_name": "Creator Alpha"},
+        {"node_id": "n13", "canonical_name": ""},
+        {"node_id": "n14"},
+    ]
+    roster = build_spillover_roster(nodes)
+    # Multi-word phrases survive (even outlet names — see docstring).
+    assert roster == ["Creator Alpha", "Rajab Butt", "The Current"]
+    # Single tokens never survive: substring matching would let them
+    # hide inside unrelated words ("It" inside "with", "AI" inside
+    # "said") and fuse unrelated packets into fake events.
+    for junk in ("AI", "YouTube", "It", "@No", "Hate", "Dawn", "@PUBG",
+                 "Wife"):
+        assert junk not in roster
+
+
+def test_build_spillover_roster_empty_snapshot_is_empty():
+    from s05_spillover.spillover import build_spillover_roster
+
+    assert build_spillover_roster([]) == []
+    assert build_spillover_roster(None) == []

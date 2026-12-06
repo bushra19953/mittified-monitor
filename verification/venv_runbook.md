@@ -337,7 +337,7 @@ If you cloned the repo somewhere other than
 importing. The working directory is the project's `src/` folder
 (`%USERPROFILE%\mittified-monitor\src`).
 
-### 7a. Sweeps task (jittered 1–2h, around the clock)
+### 7a. Sweeps task (hourly, around the clock)
 
 In an **admin** Command Prompt, from the project folder:
 
@@ -350,11 +350,16 @@ The task name must match the `<URI>` inside the XML
 
 What the schedule does (verified in the XML):
 
-- Daily trigger at 07:00, with a **1-hour random delay**
-  (`RandomDelay PT1H`), then hourly repetition for 24 hours
-  (`PT1H` interval, `PT24H` duration) — the Windows-native
-  equivalent of the jittered 1–2h sweep cycle, with overnight
-  coverage.
+- One-time trigger on 2026-12-07 at 07:00 (`TimeTrigger` — not a
+  daily trigger), with a **1-hour random delay on that first run**
+  (`RandomDelay PT1H`), so the first sweep lands 07:00–08:00.
+- Then hourly repetition indefinitely (`PT1H` interval, **no
+  `Duration`** — no daily recurrence, no 24h window), so sweeps run
+  around the clock, overnight included.
+- Task Scheduler jitters only the trigger start, not each
+  repetition, so gaps after the first run are a fixed 1h; the
+  per-handle 1–2h jitter is the sweep's own `CycleScheduler`
+  (task 18, 60–120 min per handle).
 - Hidden (`<Hidden>true</Hidden>`) — no console window flashes on
   every run.
 - Runs as your interactive user with least privilege
@@ -502,6 +507,61 @@ path, never hardcoded". Do not invent a folder for these files. When
 they arrive, ask where the loader should be pointed, or leave them
 out: the system runs without them (benchmarks then use the shipped
 synthetic stand-ins).
+
+## 13. Acceptance checklist — Blocker 6 (script READY, live run BLOCKED)
+
+The acceptance script is `verification/acceptance_check.py`. It is
+**prepared and proven to execute** (each check tested against a copy
+of the live store), but the live acceptance run itself is **BLOCKED**
+until the corpus files above arrive and the target machine is ready —
+do not report acceptance as done from the test runs below.
+
+It checks, in order: (1) morning queue >= 3; (2) at least one scored
+lead carries a measured velocity above zero; (3) the spillover stage
+ran and produced events; (4) cluster/lead IDs identical across 2
+consecutive rebuilds (diff must be 0); (5) `weights.json` written by
+the s10 learning stage in this run, with at least one weight off its
+1.0 default. Each check prints PASS/FAIL with its measured value;
+exit code is 0 only if all five pass.
+
+**Live run (repo root, after a clean pipeline run):**
+
+```
+set PYTHONPATH=src;slices
+.venv\Scripts\python.exe -m mittified_monitor --pipeline > pipeline_run.log 2>&1
+.venv\Scripts\python.exe verification\acceptance_check.py --data %LOCALAPPDATA%\MittifiedMonitor --pipeline-log pipeline_run.log --weights-mtime-before %WM_BEFORE%
+```
+
+(`%WM_BEFORE%` is the `weights.json` mtime in epoch seconds recorded
+*before* the pipeline run; without it, check 5 falls back to comparing
+`updated_at` against `learning_state.json`, which is weaker evidence.
+Record at least one new triage decision before the run — without new
+learning signal the learning stage legitimately leaves `weights.json`
+untouched and check 5 fails honestly.)
+
+**Expected output for a passing run** (values will differ):
+
+```
+[1/5] queue >= 3 ... PASS  queue=3  [...]
+[2/5] velocity > 0 ... PASS  max_ratio=4.00 z=3.00 (entity '...', lead lead-cluster-...)
+[3/5] spillover active ... PASS  events=2 (correlated_stories.jsonl), stage-ran: yes
+[4/5] deterministic IDs ... PASS  diff=0 (clusters=... leads=... identical across 2 rebuilds)
+[5/5] weights.json by s10 ... PASS  features=... differing=... updated_at=... written_by_this_run=yes
+ACCEPTANCE: 5/5 PASS
+```
+
+**Known blockers inside the script (marked `[AWAITING FEATURE]`):**
+check 2 tiers (a)/(b) and check 3 cannot pass yet — no measured
+velocity reaches the scorer (`__main__` passes no `early_by_lead`,
+and the velocity bonus is not persisted on the Lead row), and no
+spillover stage is wired into the pipeline, so no spillover artifact
+exists on the store. Check 2 currently passes only via a recompute
+from the store's own packets; check 3 fails until the spillover
+wiring lands. Check 4 runs its double rebuild on a temp copy of the
+store (never the live store) — do **not** substitute a literal double
+`--pipeline` run: the second sweep ingests new packets, so IDs
+legitimately change, and the pipeline's gates stage without
+`rebuild` skips existing clusters and would pass vacuously.
 
 ---
 

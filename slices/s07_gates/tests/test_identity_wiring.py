@@ -27,6 +27,7 @@ packets), with fictional names standing in for the real ones:
 from mittified_monitor.core.models import to_dict
 from mittified_monitor.core.store import JsonlStore
 from s03_graph.identity import resolve_creators
+from s07_gates.clustering import deterministic_cluster_id
 from s07_gates.gates import (
     _fold_mention_nodes,
     _handle_to_canonical,
@@ -127,16 +128,18 @@ def test_split_creator_across_platforms_is_one_identity(tmp_path):
     assert result["creator_identities"] == 2
     assert result["clusters"] == 2
     assert result["probation_candidates"] == 2
-    assert result["probation_candidate_clusters"] == [
-        "cluster-001", "cluster-002"]
+    alpha_id = deterministic_cluster_id(_duckybhai_shape_packets())
+    beta_id = deterministic_cluster_id(_mittified_shape_packets())
+    assert result["probation_candidate_clusters"] == sorted(
+        [alpha_id, beta_id])
     rows = _read(base, "gated_stories")
     by_cluster = {r["cluster_id"]: r for r in rows}
-    assert by_cluster["cluster-001"]["probation_creators"] == ["creatoralpha"]
-    assert by_cluster["cluster-002"]["probation_creators"] == ["creatorbeta"]
+    assert by_cluster[alpha_id]["probation_creators"] == ["creatoralpha"]
+    assert by_cluster[beta_id]["probation_creators"] == ["creatorbeta"]
     # The IG/TikTok/X trio clustered on the canonical id, not on three
     # raw handles.
-    assert by_cluster["cluster-001"]["packet_ids"] == ["a1", "a2", "a3"]
-    assert by_cluster["cluster-002"]["packet_ids"] == ["b1", "b2"]
+    assert by_cluster[alpha_id]["packet_ids"] == ["a1", "a2", "a3"]
+    assert by_cluster[beta_id]["packet_ids"] == ["b1", "b2"]
 
 
 def test_vlogs_variant_merges_only_via_resolved_identity(tmp_path):

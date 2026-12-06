@@ -150,24 +150,36 @@ class _HandleGroup:
         self.normalized = normalized
         self.raw_handles: set[str] = set()
         self.packets: list = []
+        # Lazily computed, invalidated by add(): _merge_signal reads these
+        # once per pair, so recomputing them per call made resolve_creators
+        # O(groups^2 * packets) (~10s on the live store). Same values,
+        # computed once per group.
+        self._video_refs: set[str] | None = None
+        self._urls: set[str] | None = None
 
     def add(self, packet) -> None:
         self.packets.append(packet)
         self.raw_handles.add((packet.creator_handle or "").strip())
+        self._video_refs = None
+        self._urls = None
 
     @property
     def video_refs(self) -> set[str]:
-        out: set[str] = set()
-        for packet in self.packets:
-            ref = _video_ref(packet.source_url or "")
-            if ref:
-                out.add(ref)
-        return out
+        if self._video_refs is None:
+            out: set[str] = set()
+            for packet in self.packets:
+                ref = _video_ref(packet.source_url or "")
+                if ref:
+                    out.add(ref)
+            self._video_refs = out
+        return self._video_refs
 
     @property
     def urls(self) -> set[str]:
-        return {(p.source_url or "").strip().rstrip("/") for p in self.packets
-                if (p.source_url or "").strip()}
+        if self._urls is None:
+            self._urls = {(p.source_url or "").strip().rstrip("/") for p in self.packets
+                          if (p.source_url or "").strip()}
+        return self._urls
 
 def _merge_signal(a: _HandleGroup, b: _HandleGroup) -> dict | None:
     """The strongest merge signal between two handle-groups, or None.

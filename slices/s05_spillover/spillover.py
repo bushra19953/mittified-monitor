@@ -33,8 +33,45 @@ from datetime import datetime
 from mittified_monitor.core.models import AssetPacket
 from s07_gates.clustering import _effective_date
 
+# Roster hygiene is s03's: the generic-entity stoplist (platforms, family
+# words, "AI") that mention_velocity applies before matching.
+from s03_graph.mention_velocity import GENERIC_ENTITY_STOPLIST
+
 from .models import SpilloverEvent
 from .textutil import normalize_text, parse_ts, to_iso
+
+
+def build_spillover_roster(snapshot_nodes: list | None) -> list[str]:
+    """Roster for :func:`detect_spillover` from graph snapshot nodes.
+
+    Only multi-word phrases survive. ``detect_spillover`` matches
+    roster entries as plain substrings of normalized text, so a
+    single token like ``"It"``, ``"AI"`` or ``"@No"`` matches inside
+    unrelated words and fuses unrelated packets into one fake
+    "event": measured on the live store, the raw graph roster
+    produced 17 events and would have admitted 25 unrelated
+    singletons through the single-clip gate. A whole phrase cannot
+    hide inside another word, so phrases are safe under substring
+    matching. The s03 generic-entity stoplist applies first, and
+    canonical names only are used — node aliases are handle spellings
+    (``"duckybhai"``) that match hashtag text and split one story's
+    signatures across packets. Known recall gaps (documented, not
+    silent): single-token topics such as PUBG/PMGC never form an
+    event, and a multi-word outlet name in a packet (``"Pakistan
+    Connect"``) can split that packet's signature off its story's
+    burst. Returns roster entries in snapshot order, deduplicated.
+    """
+    roster: list[str] = []
+    for node in snapshot_nodes or []:
+        name = str((node or {}).get("canonical_name", "") or "")
+        key = normalize_text(name)
+        if not key or key in GENERIC_ENTITY_STOPLIST:
+            continue
+        if " " not in key:
+            continue
+        if name not in roster:
+            roster.append(name)
+    return roster
 
 
 def _signature(packet: AssetPacket, roster: list[str]) -> tuple[str, ...]:

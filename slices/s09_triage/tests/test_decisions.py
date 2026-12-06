@@ -85,13 +85,17 @@ def test_decide_cover_lifts_weights_immediately(data_dir):
              encoding="utf-8").read())
     assert decision.decision_id in state["applied_decision_ids"]
     # The learning stage sees the same ledger row and skips it: the
-    # weight stays 1.10, never compounded to 1.21 by a second pass.
+    # decision is never compounded to 1.21 by a second pass. The
+    # weight still moves, though — objective learning (step 4b) lifts
+    # platform:youtube x1.02 once per converged fixture lead, and two
+    # carry it (lead-001 youtube+instagram, lead-003 tiktok+youtube),
+    # so 1.10 x 1.02^2. The decision itself applied exactly once.
     result = run_learning_stage(base=data_dir)
     assert result["decisions_seen"] == 1
     assert result["decisions_applied"] == 0
     assert result["decisions_skipped_already_applied"] == 1
     assert Weights(path=os.path.join(data_dir, "weights.json")).get(
-        "platform:youtube") == pytest.approx(1.10)
+        "platform:youtube") == pytest.approx(1.10 * 1.02 ** 2)
 
 
 def test_decide_kill_drops_weights_and_missing_lead_skips_learning(data_dir):

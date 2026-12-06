@@ -151,7 +151,7 @@ def comment_gap_item(
 
 def _validate_item(item: dict) -> None:
     text = (item.get("text") or "").strip()
-    comments = item.get("comments") or []
+    comments = item.get("comments") or item.get("khabri_comments") or []
     url = (item.get("source_url") or "").strip()
     if not text and not comments and not url:
         raise ValueError(
@@ -174,7 +174,7 @@ def build_batches(
     items: list[dict], kind: str, batch_prefix: str = "gemini"
 ) -> list[GeminiBatch]:
     """Validate and chunk items into <= 5-item Gemini Web batches."""
-    if kind not in ("transcription", "comment_gap", "bookmark"):
+    if kind not in ("transcription", "comment_gap", "bookmark", "story"):
         raise ValueError(f"unknown batch kind: {kind!r}")
     for item in items:
         _validate_item(item)
@@ -202,6 +202,19 @@ def batch_to_markdown(batch: GeminiBatch) -> str:
             lines.append(item["text"])
         for comment in item.get("comments", []):
             lines.append(f"- {comment}")
+        # Story items (gemini_export): structured Khabri 2.0 comments,
+        # ranked by likes, with unanswered proof/clip gaps flagged.
+        for comment in item.get("khabri_comments", []):
+            gap = ""
+            if comment.get("is_gap") and comment.get("answered") is False:
+                gap = " [UNANSWERED proof/clip GAP]"
+            elif comment.get("is_gap"):
+                gap = " [proof/clip gap]"
+            lines.append(
+                f"- [{comment.get('likes', 0)} likes] "
+                f"{comment.get('author', '')}: {comment.get('text', '')}"
+                f"{gap} (packet {comment.get('packet_id', '?')})"
+            )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

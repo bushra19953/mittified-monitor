@@ -8,7 +8,9 @@ parsing — including the corrected 2026-12-06 finding that a
 non-null ``first_story_to_show`` means a LIVE story whose content
 is gated (recorded, never packetized), while an empty bucket means
 no live story right now (not a block). No real handles, no real
-bucket ids, no instaloader calls.
+bucket ids, no instaloader NETWORK calls (one test constructs a
+real Instaloader only to prove the session apply sets its
+``context.username`` — construction + cookie-jar set, no request).
 """
 
 from datetime import datetime, timezone
@@ -17,16 +19,26 @@ import json
 import pytest
 
 from facebook import FacebookBlockedError
+from instaloader import (ConnectionException, LoginRequiredException,
+                         TooManyRequestsException)
+from instagram import InstaloaderLoader
+# SessionFileError comes from `stories` (not `sessions`): the slice is
+# importable two ways (bare `sessions` vs package `s02_sweep.sessions`)
+# and the two copies are different class objects — the one `stories`
+# raises is the one it bound, so tests must catch that exact object.
 from sessions import SessionHaltError, load_session_state
+from stories import SessionFileError
 from stories import (
     FACEBOOK_BLOCKED_REASON,
     FacebookStoriesAdapter,
     InstagramStoriesAdapter,
+    _RealStoriesLoader,
     _decode_story_id,
     build_facebook_stories_adapters,
     build_instagram_stories_adapters,
     extract_facebook_story_bucket,
     facebook_storyitem_to_packet,
+    mobile_reels_to_stories,
     storyitem_to_packet,
 )
 
@@ -345,17 +357,20 @@ def test_build_facebook_stories_adapters_reads_pages_key():
 
 # --- logged-in session plumbing (Bushra's pick, 2026-12-06) -----------
 
-def _write_session_state(tmp_path):
+def _write_session_state(tmp_path, username=None):
     """Fake storage_state.json (fake cookie values only)."""
     path = tmp_path / "storage_state.json"
-    path.write_text(json.dumps({
+    data = {
         "cookies": [
             {"name": "sessionid", "value": "fixture-sessionid",
              "domain": ".instagram.com", "path": "/",
              "expires": -1, "secure": True, "httpOnly": True},
         ],
         "origins": [],
-    }), encoding="utf-8")
+    }
+    if username is not None:
+        data["username"] = username
+    path.write_text(json.dumps(data), encoding="utf-8")
     return str(path)
 
 
@@ -489,6 +504,168 @@ def test_instagram_session_apply_failure_trips_breaker_no_poll(tmp_path):
     assert "session could not be applied" in adapter.blocked_reason
     # Never silently fell back to anonymous: no profile was read.
     assert loader.profile_calls == 0
+
+
+def test_real_stories_loader_apply_session_sets_context_username(tmp_path):
+    """Cookies alone do NOT log instaloader in (2026-12-06 bug).
+
+    ``get_stories`` is ``@_requires_login`` and ``is_logged_in`` is
+    just ``bool(context.username)`` — the old apply path set the
+    cookies and stopped, so every live call raised
+    LoginRequiredException before any request. The fix sets
+    ``context.username`` from the session file's top-level
+    ``username``. Real Instaloader construction only: no network.
+    """
+    state = load_session_state(
+        _write_session_state(tmp_path, username="fixture-handle"))
+    real = _RealStoriesLoader(InstaloaderLoader(), session_state=state)
+    assert real.apply_session() == 1
+    assert real._instaloader.context.username == "fixture-handle"
+    assert real._instaloader.context.is_logged_in is True
+    # Second apply is a no-op (already applied).
+    assert real.apply_session() == 0
+
+
+def test_real_stories_loader_apply_session_without_username_raises(tmp_path):
+    """A session file with no username is unusable, loudly.
+
+    The username is never guessed: the loader raises SessionFileError
+    and the adapter trips its breaker (never a silent anonymous poll).
+    """
+    state = load_session_state(_write_session_state(tmp_path))
+    assert state.username is None
+    real = _RealStoriesLoader(InstaloaderLoader(), session_state=state)
+    with pytest.raises(SessionFileError, match="username"):
+        real.apply_session()
+
+
+# --- mobile reels_media transport (2026-12-06) --------------------------
+#
+# instaloader's web graphql endpoint returns the HTML app shell from
+# this VM, so the session path uses the mobile reels_media API
+# instead. Fixture JSON only here; the live endpoint was verified
+# with the real session the same day (status ok).
+
+_MOBILE_FIXTURE = {
+    "reels": {
+        "111": {"id": "111", "items": [
+            {"id": "333111222444555_111", "taken_at": 1765000000,
+             "expiring_at": 1765086400, "media_type": 1,
+             "caption": {"text": "hello story"}},
+            {"id": "333111222444556_111", "taken_at": 1765000100,
+             "expiring_at": 1765086500, "media_type": 2,
+             "caption": None},
+        ]},
+        "222": {"id": "222", "items": []},
+    },
+    "status": "ok",
+}
+
+
+def test_mobile_reels_to_stories_maps_photo_and_video():
+    stories = mobile_reels_to_stories(_MOBILE_FIXTURE)
+    assert len(stories) == 1  # reel 222 is empty, no story
+    items = list(stories[0].get_items())
+    assert len(items) == 2
+    photo, video = items
+    assert photo.mediaid == "333111222444555"
+    assert video.mediaid == "333111222444556"
+    assert photo.is_video is False
+    assert video.is_video is True
+    assert photo.caption == "hello story"
+    assert video.caption == ""
+    packet = storyitem_to_packet(photo, "mittified", now=NOW)
+    assert packet.kind == "story"
+    assert packet.source_url == (
+        "https://www.instagram.com/stories/mittified/333111222444555/")
+    assert packet.metrics["media_id"] == "333111222444555"
+    assert packet.metrics["published"] == datetime.fromtimestamp(
+        1765000000, tz=timezone.utc).isoformat()
+    assert packet.metrics["expires_at"] == datetime.fromtimestamp(
+        1765086400, tz=timezone.utc).isoformat()
+    assert packet.metrics["is_video"] is False
+    assert packet.text == "hello story"
+
+
+def test_mobile_reels_to_stories_empty_and_malformed():
+    assert mobile_reels_to_stories({}) == []
+    assert mobile_reels_to_stories({"reels": {}}) == []
+    assert mobile_reels_to_stories({"reels": {"1": {"items": [
+        {"id": ""}, {"taken_at": 1}]}}}) == []
+    assert mobile_reels_to_stories({"reels": None}) == []
+
+
+class FakeMobileResponse:
+    def __init__(self, status_code=200, payload=None, bad_json=False):
+        self.status_code = status_code
+        self._payload = payload
+        self._bad_json = bad_json
+
+    def json(self):
+        if self._bad_json:
+            raise ValueError("No JSON object could be decoded")
+        return self._payload
+
+
+class FakeMobileSession:
+    """Records mobile API calls; returns a canned response."""
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append({"url": url, "params": params,
+                           "headers": headers, "timeout": timeout})
+        return self.response
+
+
+def _real_loader_with_fake_mobile_session(tmp_path, response):
+    """Real _RealStoriesLoader, session applied, transport faked."""
+    state = load_session_state(
+        _write_session_state(tmp_path, username="fixture-handle"))
+    real = _RealStoriesLoader(InstaloaderLoader(), session_state=state)
+    assert real.apply_session() == 1
+    fake = FakeMobileSession(response)
+    real._instaloader.context._session = fake
+    return real, fake
+
+
+def test_real_stories_loader_get_stories_uses_mobile_api(tmp_path):
+    real, fake = _real_loader_with_fake_mobile_session(
+        tmp_path, FakeMobileResponse(200, _MOBILE_FIXTURE))
+    stories = list(real.get_stories([111]))
+    assert len(stories) == 1
+    assert len(list(stories[0].get_items())) == 2
+    assert len(fake.calls) == 1
+    call = fake.calls[0]
+    assert call["url"] == (
+        "https://i.instagram.com/api/v1/feed/reels_media/")
+    assert call["headers"]["X-IG-App-ID"] == "124024574287414"
+    assert "X-IG-Device-ID" not in call["headers"]  # no ig_did cookie
+    assert json.loads(call["params"]["reel_ids"]) == ["111"]
+
+
+def test_real_stories_loader_mobile_429_raises_halt_exception(tmp_path):
+    real, _fake = _real_loader_with_fake_mobile_session(
+        tmp_path, FakeMobileResponse(429, {}))
+    with pytest.raises(TooManyRequestsException):
+        real.get_stories([111])
+
+
+def test_real_stories_loader_mobile_login_fail_raises(tmp_path):
+    real, _fake = _real_loader_with_fake_mobile_session(
+        tmp_path, FakeMobileResponse(
+            200, {"status": "fail", "message": "login_required"}))
+    with pytest.raises(LoginRequiredException):
+        real.get_stories([111])
+
+
+def test_real_stories_loader_mobile_bad_json_raises(tmp_path):
+    real, _fake = _real_loader_with_fake_mobile_session(
+        tmp_path, FakeMobileResponse(200, None, bad_json=True))
+    with pytest.raises(ConnectionException):
+        real.get_stories([111])
 
 
 def test_facebook_session_uses_browser_not_opener(tmp_path):

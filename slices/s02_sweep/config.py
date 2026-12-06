@@ -30,6 +30,14 @@ max_items_per_surface = 200
 max_items_total = 1000
 # Hard wall-clock budget for one sweep pass, seconds.
 time_budget_seconds = 900
+# Podcast intake budget per sweep (BLOCKER 2, 2026-12-06): the real
+# corpus is <2% podcasts, but 3 podcast RSS feeds x the per-surface
+# cap could flood a sweep with up to 600 episodes (the live store is
+# ~55% podcasts). A hard per-sweep cap of 5 keeps podcast intake at
+# corpus scale on a normal sweep, so social/news packets dominate
+# intake. The cap is shared across ALL podcast feeds in the pass, not
+# per feed. 0 = no podcast packets at all.
+podcast_max_items_per_sweep = 5
 
 [pacing]
 # Minimum gap between two requests to the same host, seconds.
@@ -112,7 +120,7 @@ youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68Ua
 # verified live 2026-12-06 — feed title "Soomro Says", latest video
 # 2026-11-30 ("INDIAN AND PAKISTANI STREAMERS SHOCKED ON HORAA
 # ESPORTS ELIMINATION").
-instagram = mittified, duckybhai, soomrosays
+instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, sistrology, ikhlas.ahmed, rajab.butt94, nadia.hussain, shehrmaindihat, ukhano, rahimpardesi, badlaabrother, ganjiswag, syedfahad, shahveerjafry, zulqarnainsikandar
 news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
 x =
 facebook =

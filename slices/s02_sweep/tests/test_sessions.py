@@ -363,3 +363,27 @@ def test_apply_session_cookies_requires_a_jar(tmp_path):
     state = load_session_state(_write_fixture_state(tmp_path))
     with pytest.raises(SessionFileError, match="no cookie jar"):
         apply_session_cookies_to_loader(object(), state)
+
+
+def test_load_session_state_reads_username(tmp_path):
+    """Top-level 'username' in the file is the session's account.
+
+    The IG stories loader needs it: instaloader counts a session as
+    logged in only when context.username is set (2026-12-06 bug —
+    cookies alone left get_stories blocked before any request).
+    """
+    path = tmp_path / "storage_state.json"
+    path.write_text(json.dumps({
+        "username": "fixture-handle",
+        "cookies": [
+            {"name": "sessionid", "value": "fixture-sessionid",
+             "domain": ".instagram.com", "path": "/",
+             "expires": -1, "secure": True, "httpOnly": True},
+        ],
+        "origins": [],
+    }), encoding="utf-8")
+    assert load_session_state(str(path)).username == "fixture-handle"
+
+
+def test_load_session_state_username_defaults_to_none(tmp_path):
+    assert load_session_state(_write_fixture_state(tmp_path)).username is None

@@ -9,6 +9,12 @@ from .evidence import flag_missing_evidence, missing_receipt_types
 from .feuds import FeudRegistry, feud_fingerprint
 from .gemini_batch import (bookmark_item, build_batches, comment_gap_item,
                            transcript_item, write_batch)
+from .gemini_export import (
+    build_launch_card_record,
+    export_admitted_delta,
+    khabri_comments_for_story,
+    unanswered_gaps,
+)
 from .gemini_findings import record_gemini_finding
 from .hysteresis import AlertHysteresis
 from .launch_card import build_launch_card, pick_exhibits
@@ -35,6 +41,7 @@ __all__ = [
     "bookmark_item",
     "build_batches",
     "build_launch_card",
+    "build_launch_card_record",
     "comment_gap_item",
     "current_phase",
     "detect_phases",
@@ -53,5 +60,8 @@ __all__ = [
     "segments_from_silence",
     "strip_clutter",
     "transcript_item",
+    "export_admitted_delta",
+    "khabri_comments_for_story",
+    "unanswered_gaps",
     "write_batch",
 ]

@@ -60,6 +60,7 @@ calls any AI API.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 
@@ -73,12 +74,21 @@ from mittified_monitor.core.models import (
 )
 from mittified_monitor.core.store import JsonlStore
 
+# Spillover wiring (second-brain decision, 2026-12-06): the gates stage
+# runs s05 detect_spillover on the kept packets after clustering/dedupe
+# and feeds the events to the gates below and (via
+# spillover_events.jsonl) to scoring. Cross-slice import, same pattern
+# as the s03/s06 imports below.
+from s05_spillover.models import to_dict as spillover_event_to_dict
+from s05_spillover.spillover import build_spillover_roster, detect_spillover
+
 from .clustering import (
     DEFAULT_OVERLAP_THRESHOLD,
     STOPWORDS,
     DedupeResult,
     apply_receipt_stamp,
     cluster_packets,
+    deterministic_cluster_id,
     packet_entities,
 )
 from .normalize import normalize_entity, normalize_tokens
@@ -119,6 +129,14 @@ SPILLOVER_SIGNALS = {
     "sponsor_action",
     "legal_action",
     "multi_creator_response",
+    # Detected cross-surface spillover (task 44, second-brain decision
+    # 2026-12-06): the gates stage runs s05 detect_spillover after
+    # clustering/dedupe and passes this signal for every cluster whose
+    # packets take part in a spillover event — the story demonstrably
+    # jumped surfaces, so it is not an isolated single clip. It is a
+    # signal kind, not a threshold change: the single-clip gate still
+    # blocks 1-packet/1-platform clusters with no spillover at all.
+    "cross_surface_spillover",
 }
 
 
@@ -341,7 +359,9 @@ def context_from_packets(
 
     Derivable from packets: packet/platform counts, multi-creator spillover
     (>= 2 distinct handles), deleted-upload spillover (metrics flag), and
-    primary-receipt presence (a post/clip/reel with a URL counts as video,
+    primary-receipt presence (a clip/reel with a URL counts as video —
+    a plain text post never does (FIX 2, 2026-12-06: the scorer treats
+    text posts as rumor, so the gates must not admit on them),
     a podcast with a URL counts as audio, a news-platform packet as a news
     report, metrics.has_screenshot as a screenshot). A podcast/reel
     WITHOUT a URL grants no receipt. Sponsor / legal spillover and claim details cannot be
@@ -362,7 +382,7 @@ def context_from_packets(
             receipt_kinds.append("screenshot")
         elif p.platform == "news":
             receipt_kinds.append("news_report")
-        elif p.kind in ("post", "clip", "reel") and p.source_url:
+        elif p.kind in ("clip", "reel") and p.source_url:
             receipt_kinds.append("video")
         elif p.kind == "podcast" and p.source_url:
             receipt_kinds.append("audio")
@@ -490,17 +510,22 @@ def _merge_duplicate_clusters(
     duplicates_by_cluster): duplicates_by_cluster maps each merged
     cluster_id to {duplicate_packet_id: origin_packet_id} for every
     duplicate collapsing into it ({} when none), so the audit row records
-    duplicates instead of silently dropping them. Merged clusters keep
-    the smallest cluster_id of the group, the union of entities, the
-    earliest first_seen_at, and packet_ids in input-packet order.
-    Clusters with no duplicate edge pass through unchanged. A duplicate
-    whose origin is in no cluster is kept, never silently dropped: only
-    duplicates with a clustered origin are folded away.
+    duplicates instead of silently dropping them. A merged cluster's id
+    is RECOMPUTED from its kept member packets (deterministic_cluster_id
+    over the earliest primary URL) — it must equal the id clustering
+    would have assigned the merged set directly, or the same story gets
+    one id via the dedupe path and another via the direct path. The
+    earliest kept packet is always an origin (duplicates are later
+    packets), so the recompute is stable. Clusters with no duplicate
+    edge pass through unchanged. A duplicate whose origin is in no
+    cluster is kept, never silently dropped: only duplicates with a
+    clustered origin are folded away.
     """
     cluster_of: dict[str, int] = {}
     for idx, cluster in enumerate(clusters):
         for pid in cluster.packet_ids:
             cluster_of[pid] = idx
+    by_id = {p.packet_id: p for p in packets}
     parent = list(range(len(clusters)))
 
     def find(x: int) -> int:
@@ -532,10 +557,15 @@ def _merge_duplicate_clusters(
     duplicates_by_cluster: dict[str, dict[str, str]] = {}
     for members in sorted(groups.values(), key=lambda g: min(g)):
         member_clusters = [clusters[i] for i in members]
-        cluster_id = min(c.cluster_id for c in member_clusters)
         packet_ids = sorted(
             {pid for c in member_clusters for pid in c.packet_ids} - dropped,
             key=lambda pid: order.get(pid, 1 << 30),
+        )
+        # Re-key from the kept members: the merged cluster's id must be
+        # the content-derived id of its own packet set (see the
+        # docstring), not the smallest pre-merge id.
+        cluster_id = deterministic_cluster_id(
+            [by_id[pid] for pid in packet_ids if pid in by_id]
         )
         entities = sorted({e for c in member_clusters for e in c.entities})
         first_seen = min(
@@ -559,6 +589,38 @@ def _merge_duplicate_clusters(
             and find(cluster_of[origin]) == group_root
         }
     return merged, duplicates_by_cluster
+
+
+def _rekey_clusters_to_content(
+    clusters: list[Cluster],
+    packets: list[AssetPacket],
+) -> list[Cluster]:
+    """Recompute every cluster's id from its own member packets.
+
+    The s06 comment merge (merge_linked_comments_into_parent_clusters,
+    s06-owned) keeps the smallest pre-merge cluster_id for a merged
+    cluster — deterministic, but NOT the content-derived id of the
+    merged set, so the same story would carry one id via the merge
+    path and another via direct clustering. This pass restores the
+    invariant after that merge: an unmerged cluster re-keys to the
+    id it already has (the function is idempotent), a merged one gets
+    the id its own packet set derives. Applied in run_gates_stage
+    before the task-63 dedupe merge, which re-keys its own merges.
+    """
+    by_id = {p.packet_id: p for p in packets}
+    rekeyed: list[Cluster] = []
+    for cluster in clusters:
+        members = [by_id[pid] for pid in cluster.packet_ids if pid in by_id]
+        rekeyed.append(
+            Cluster(
+                cluster_id=deterministic_cluster_id(members),
+                packet_ids=list(cluster.packet_ids),
+                entities=list(cluster.entities),
+                phase=cluster.phase,
+                first_seen_at=cluster.first_seen_at,
+            )
+        )
+    return rekeyed
 
 
 # ---------------------------------------------------------------------------
@@ -860,6 +922,28 @@ def _probation_candidates(
     return candidates
 
 
+def _write_spillover_events(base: str | None, events) -> str | None:
+    """Write spillover events as JSONL (one row per event).
+
+    Derived snapshot, rewritten deterministically on every run — the
+    same precedent as s05 correlation.write_correlated_stories, so a
+    re-run never duplicates events and a fresh packet set replaces
+    stale ones. No events -> no file (a previous run's file is
+    removed, so a stale event can never linger). Returns the path
+    written, or None when nothing was written.
+    """
+    path = JsonlStore("spillover_events", base=base).path
+    if not events:
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+    with open(path, "w", encoding="utf-8") as f:
+        for event in events:
+            f.write(json.dumps(
+                spillover_event_to_dict(event), ensure_ascii=False) + "\n")
+    return path
+
+
 def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     """Stage 3: cluster packets, gate every cluster, write Leads + audit.
 
@@ -910,6 +994,18 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         packets belonging to the lead. Without this file the scoring
         stage finds no packets for any lead (Lead rows carry no packet
         list) and everything scores 0.0.
+      - spillover_events.jsonl: one row per detected cross-surface
+        spillover event (s05 detect_spillover, task 44 — second-brain
+        decision 2026-12-06), rewritten deterministically on every
+        run. Computed on the kept origin packets AFTER clustering /
+        dedupe and BEFORE the admit loop, so a cluster taking part in
+        an event carries the "cross_surface_spillover" signal into
+        single_clip_gate (a story that jumped surfaces is not an
+        isolated single clip), the audit row records the event ids,
+        and run_scoring_stage reads the file for the correlation
+        bonus. Roster: graph snapshot canonical names filtered by
+        s05 build_spillover_roster (multi-word phrases only). No gate
+        threshold changes.
 
     Idempotent: a re-run skips clusters whose lead_id already exists in
     leads.jsonl (and whose cluster_id already exists in
@@ -956,12 +1052,15 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     # metrics["parent_packet_id"]), then fold each linked comment's
     # cluster into its parent's cluster — clustering.py is untouched.
     packets = attach_comments_to_parents(packets)
-    clusters = merge_linked_comments_into_parent_clusters(
-        cluster_packets(
+    clusters = _rekey_clusters_to_content(
+        merge_linked_comments_into_parent_clusters(
+            cluster_packets(
+                packets,
+                min_shared_entities=2,
+                known_creators=known_creators,
+                creator_identities=handle_to_canonical,
+            ),
             packets,
-            min_shared_entities=2,
-            known_creators=known_creators,
-            creator_identities=handle_to_canonical,
         ),
         packets,
     )
@@ -984,6 +1083,38 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     probation = _probation_candidates(
         clusters, by_id, known_creators, handle_to_canonical
     )
+    # Spillover wiring (second-brain decision, 2026-12-06): detect
+    # cross-surface spillover on the KEPT origin packets, AFTER
+    # clustering/dedupe and BEFORE the admit loop below, so the events
+    # are available to the gates decisions (a cluster taking part in
+    # an event carries the "cross_surface_spillover" signal into
+    # single_clip_gate) and to scoring (events are written to
+    # spillover_events.jsonl, which run_scoring_stage reads for the
+    # correlation bonus). The roster is the graph snapshot's canonical
+    # names filtered by build_spillover_roster (multi-word phrases
+    # only — substring matching is only safe for phrases). No gate
+    # threshold changes: the signal only ever ADDS the spillover the
+    # single-clip gate already asks about.
+    kept_packets = [
+        by_id[pid]
+        for cluster in clusters
+        for pid in cluster.packet_ids
+        if pid in by_id
+    ]
+    spillover_roster = build_spillover_roster(
+        (snapshot or {}).get("nodes", []) or []
+    )
+    spillover_events = detect_spillover(kept_packets, spillover_roster)
+    _write_spillover_events(base, spillover_events)
+    spillover_by_packet: dict[str, list[str]] = {}
+    for event in spillover_events:
+        for pid in event.packet_ids:
+            spillover_by_packet.setdefault(pid, []).append(event.event_id)
+    spillover_cluster_ids = {
+        cluster.cluster_id
+        for cluster in clusters
+        if any(pid in spillover_by_packet for pid in cluster.packet_ids)
+    }
     packets_with_entities = sum(
         1 for p in packets if packet_entities(p)
     )
@@ -1023,10 +1154,24 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
 
     for cluster in clusters:
         members = [by_id[pid] for pid in cluster.packet_ids if pid in by_id]
+        # Spillover signal for this cluster: the events its packets
+        # take part in (see above). The SAME signal goes into the
+        # admit decision and the per-gate audit detail, so the audit
+        # row never disagrees with the decision.
+        cluster_spillover_events = sorted({
+            event_id
+            for pid in cluster.packet_ids
+            for event_id in spillover_by_packet.get(pid, [])
+        })
+        spillover_signals = (
+            ["cross_surface_spillover"]
+            if cluster_spillover_events else []
+        )
         # The authoritative decision — gates run on every cluster.
-        verdict = admit_cluster(cluster, members)
+        verdict = admit_cluster(
+            cluster, members, spillover=spillover_signals)
         # Per-gate detail for the audit row (same inputs, same outcome).
-        ctx = context_from_packets(members)
+        ctx = context_from_packets(members, spillover=spillover_signals)
         gate_verdicts: dict[str, dict] = {}
         for gate_fn in GATES:
             gate_verdict = gate_fn(ctx)
@@ -1072,6 +1217,7 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
                     "passed": verdict.passed,
                     "blocked_reason": verdict.blocked_reason,
                     "lead_id": lead_id,
+                    "spillover_events": cluster_spillover_events,
                     "probation_candidate": cluster.cluster_id in probation,
                     "probation_creators": probation.get(cluster.cluster_id, []),
                 }
@@ -1113,4 +1259,7 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         "known_creators": (
             len(known_creators) if known_creators is not None else 0
         ),
+        "spillover_events": len(spillover_events),
+        "spillover_event_ids": [e.event_id for e in spillover_events],
+        "spillover_clusters": len(spillover_cluster_ids),
     }

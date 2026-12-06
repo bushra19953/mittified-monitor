@@ -42,6 +42,10 @@ from .evidence import (
     flag_missing_evidence,
 )
 from .gemini_batch import bookmark_item, build_batches, transcript_item, write_batch
+from .velocity import (
+    measure_arrival_velocities,
+    measure_view_velocities,
+)
 
 # --- Tunable weights (inspectable constants, no hidden magic) -------------
 TIKTOK_SINGLE_SOURCE_FACTOR = 0.5  # task 74: uncorroborated TikTok-only
@@ -104,6 +108,10 @@ class EarlySignals:
       first sighting earns no velocity bonus, by design).
     - ``surface_count``: distinct platforms in the story's packets
       (s05 correlation); 1 means an isolated single-surface story.
+      When the story's packets take part in an s05 spillover event,
+      this is the WIDER of the lead's own surface count and the
+      event's surface span — the crossover, not just the cluster, is
+      what task 44 rewards (see ``derive_early_signals``).
     - ``phase``: narrative phase from ``phases.current_phase`` (task 72).
     - ``feud_muted`` / ``feud_reopened``: s08 feud registry verdict for
       the story's entity pair (task 76).
@@ -222,6 +230,7 @@ def derive_early_signals(
     feud_muted: bool = False,
     feud_reopened: bool = False,
     credibility_factor: float = 1.0,
+    spillover_surfaces: int = 0,
 ) -> EarlySignals:
     """Build EarlySignals from a story's packets + measured upstream values.
 
@@ -229,13 +238,21 @@ def derive_early_signals(
     themselves; velocity, feud and credibility arrive measured from
     their owning slices (s03, s08 feuds, s07 ledger) and are passed
     through untouched — this function never invents them.
+    ``spillover_surfaces`` is the widest surface span of any s05
+    spillover event covering the lead's packets (read by
+    run_scoring_stage from spillover_events.jsonl, written by the
+    gates stage): a lead whose own packets sit on one surface still
+    earns the correlation bonus for the crossover its story is part
+    of — the event's span, not just the cluster's, is what task 44
+    rewards. 0 (default) means no event covers the lead.
     """
     from .phases import current_phase
 
     return EarlySignals(
         velocity_ratio=velocity_ratio,
         velocity_z=velocity_z,
-        surface_count=len({p.platform for p in packets}),
+        surface_count=max(
+            len({p.platform for p in packets}), spillover_surfaces),
         phase=current_phase(packets),
         feud_muted=feud_muted,
         feud_reopened=feud_reopened,
@@ -455,6 +472,29 @@ def _resolve_lead_packets(base: str) -> dict[str, list[str]]:
     return lead_packets
 
 
+def _spillover_surfaces_by_packet(base: str) -> dict[str, int]:
+    """packet_id -> widest spillover-event surface span covering it.
+
+    Reads ``spillover_events.jsonl`` (written by the gates stage,
+    one row per s05 detect_spillover event with ``packet_ids`` and a
+    per-platform ``surfaces`` map). A packet in several events takes
+    the widest span. Missing file -> {} (the stage ran before the
+    gates stage ever wrote events, or no event fired) — scoring is
+    unchanged, never guessed.
+    """
+    surfaces: dict[str, int] = {}
+    for record in JsonlStore("spillover_events", base=base).read_all():
+        if not isinstance(record, dict):
+            continue
+        span = len(record.get("surfaces") or {})
+        if span < 2:
+            continue
+        for pid in record.get("packet_ids") or []:
+            if pid and span > surfaces.get(str(pid), 0):
+                surfaces[str(pid)] = span
+    return surfaces
+
+
 def _packets_for_lead(
     lead: Lead,
     packets_by_id: dict[str, AssetPacket],
@@ -565,6 +605,8 @@ def _batch_item_text(lead: Lead, packets: list[AssetPacket], reason: str) -> str
 def run_scoring_stage(
     base: str | None = None,
     friction_by_lead: dict[str, FrictionSignals] | None = None,
+    early_by_lead: dict[str, EarlySignals] | None = None,
+    view_series_by_lead: dict[str, list[tuple[datetime, float]]] | None = None,
 ) -> dict:
     """Stage 4: score every admissible lead, export Gemini Web batches.
 
@@ -586,6 +628,60 @@ def run_scoring_stage(
     ``friction_by_lead`` optionally supplies human/Gemini-Web friction
     signals per lead_id (task 75); without it every lead scores with
     default (zero) friction — the stage never guesses friction.
+
+    ``early_by_lead`` optionally supplies measured deep-layer signals
+    per lead_id (velocity from s03, feud verdicts from s08, credibility
+    from the s07 ledger); without it the stage derives the early
+    signals from the lead's own packets with :func:`derive_early_signals`
+    (surface count + narrative phase — FIX 3: before this wiring the
+    stage called :func:`apply_to_lead` without the ``early`` argument,
+    so ``derive_early_signals`` never ran and the correlation / velocity
+    / phase bonuses never fired for any lead).
+
+    Velocity (FIX 4c): the derivation above now ALSO carries a measured
+    velocity pair. Before scoring, the stage resolves every lead's
+    packets once and measures the first-window arrival rate of each
+    story against the corpus baseline (``velocity.measure_arrival_velocities``)
+    — packets per hour in the first hour after the story's earliest
+    published date, median + MAD across every lead with a dated
+    packet — and passes the resulting ``(velocity_ratio, velocity_z)``
+    into :func:`derive_early_signals`, so the ``_velocity_bonus``
+    gates (ratio >= 2.0, z >= 2.0) are evaluated on real measured
+    values instead of ``None``. No bonus value or threshold changes:
+    only the missing measurement is supplied. A lead with no dated
+    packets, or a corpus with no usable baseline, measures
+    ``(None, None)`` and earns no bonus — never a guessed one.
+
+    ``view_series_by_lead`` optionally supplies a view time series
+    per lead_id — ``{lead_id: [(observed_at, views), ...]}`` with
+    ``observed_at`` a timezone-aware ``datetime`` and ``views`` a
+    cumulative count (the series the headless-learning worker builds
+    as a separate module; this stage only consumes it). When a lead
+    has a measurable series, its view velocity supersedes the arrival
+    proxy for that lead — direct view-count evidence beats packet
+    counting; when it has none, or its series cannot support a rate
+    (fewer than two observations in the first window), the arrival
+    measurement stands. Without the argument, arrival rate alone
+    drives the bonus.
+
+    Spillover (second-brain decision, 2026-12-06): the stage reads
+    ``spillover_events.jsonl`` (written by the gates stage from s05
+    detect_spillover) and passes each lead's widest covering event
+    span into :func:`derive_early_signals` as ``spillover_surfaces``,
+    so the correlation bonus (+0.5 per surface beyond the first,
+    capped at 1.0 — the task-44 bonus) fires on the crossover's
+    span, not just the lead's own cluster's surfaces. A lead whose
+    packets sit on one surface but whose story jumped to three earns
+    the full 1.0; a lead already spanning three surfaces gains
+    nothing more. No spillover file, or no event covering the lead,
+    means no boost — never guessed. Reported as
+    ``spillover_boosted_leads`` (scored leads whose event span
+    exceeded their own surface count).
+
+    A measured ``EarlySignals`` supplied per lead in
+    ``early_by_lead`` still wins over both measurements (existing
+    precedence — a caller-supplied upstream signal is never
+    overwritten by the stage's own derivation).
 
     Human-side loop (tasks 4, 12, 78): every OPEN bookmark in the s02
     bookmark queue is exported as a <= 5-item ``bookmark`` Gemini Web
@@ -609,10 +705,21 @@ def run_scoring_stage(
     ``leads_skipped_quarantined``, ``avg_score``, ``gemini_batch_items``
     and ``needs_human_reading`` — plus ``bookmark_items``,
     ``bookmark_batches`` and ``bookmark_batch_files`` for the
-    human-side loop.
+    human-side loop, and velocity reporting: ``velocity_baseline``
+    (corpus median/MAD first-window arrival rate + leads measured),
+    ``view_velocity_baseline`` (same shape for the view series, zeros
+    when no series was supplied), ``leads_with_velocity_bonus``
+    (scored leads whose measured velocity passed the bonus gates) and
+    ``velocity_undated_leads`` (scored leads with no dated packets,
+    so no velocity could be measured for them), and spillover
+    reporting: ``spillover_boosted_leads`` (scored leads whose
+    covering spillover event spanned more surfaces than their own
+    packets, so the correlation bonus grew).
     """
     base = base or data_dir()
     friction_by_lead = friction_by_lead or {}
+    early_by_lead = early_by_lead or {}
+    view_series_by_lead = view_series_by_lead or {}
 
     lead_rows = _latest_rows(JsonlStore("leads", base=base), "lead_id")
     packet_rows = _latest_rows(JsonlStore("packets", base=base), "packet_id")
@@ -625,26 +732,106 @@ def run_scoring_stage(
 
     cluster_packets = _resolve_lead_packets(base)
 
-    leads_scored = 0
-    leads_skipped_quarantined = 0
-    leads_with_no_packets = 0
-    scores: list[float] = []
-    reading_items: list[dict] = []
-    updated: dict[str, dict] = {}
+    # Spillover (second-brain decision, 2026-12-06): the gates stage
+    # writes spillover_events.jsonl (s05 detect_spillover on the kept
+    # packets, after clustering/dedupe). A lead whose packets take
+    # part in a multi-surface event earns the correlation bonus for
+    # the event's span, not just its own cluster's surfaces — the
+    # crossover is the signal task 44 rewards. The map is built once
+    # here; the per-lead span is passed into derive_early_signals
+    # below. No spillover file -> no boost, unchanged behaviour.
+    spillover_surfaces = _spillover_surfaces_by_packet(base)
 
+    # FIX 4c: measure velocity BEFORE scoring. Resolve every lead's
+    # packets once (the scoring loop below reuses this map instead of
+    # resolving again), then measure each story's first-window arrival
+    # rate against the corpus baseline. A view time series, when
+    # supplied, is measured the same way and supersedes the arrival
+    # proxy for the leads it covers.
+    lead_objs: dict[str, Lead] = {}
+    lead_packets: dict[str, list[AssetPacket]] = {}
     for lead_id in sorted(lead_rows):
         try:
             lead = from_dict(Lead, lead_rows[lead_id])
         except TypeError:
             continue
+        lead_objs[lead_id] = lead
+        lead_packets[lead_id] = _packets_for_lead(
+            lead, packets_by_id, cluster_packets)
+    arrival_baseline, arrival_by_lead = measure_arrival_velocities(
+        lead_packets)
+    view_baseline: dict = {
+        "median_rate_per_hour": 0.0, "mad": 0.0, "leads_measured": 0,
+    }
+    view_by_lead: dict = {}
+    if view_series_by_lead:
+        view_baseline, view_by_lead = measure_view_velocities(
+            view_series_by_lead)
+
+    def _measured_velocity(lead_id: str):
+        """(ratio, z, verdict) the stage measured for one lead.
+
+        View velocity wins when it yields a usable pair; otherwise
+        the arrival proxy stands. (None, None, verdict) when neither
+        measurement produced a pair.
+        """
+        view = view_by_lead.get(lead_id)
+        if view is not None and view.velocity_ratio is not None \
+                and view.velocity_z is not None:
+            return view.velocity_ratio, view.velocity_z, view.verdict
+        arrival = arrival_by_lead.get(lead_id)
+        if arrival is not None:
+            return (arrival.velocity_ratio, arrival.velocity_z,
+                    arrival.verdict)
+        return None, None, "undated"
+
+    leads_scored = 0
+    leads_skipped_quarantined = 0
+    leads_with_no_packets = 0
+    leads_with_velocity_bonus = 0
+    leads_with_spillover_boost = 0
+    velocity_undated_leads = 0
+    scores: list[float] = []
+    reading_items: list[dict] = []
+    updated: dict[str, dict] = {}
+
+    for lead_id in sorted(lead_objs):
+        lead = lead_objs[lead_id]
         if (lead.status or "").lower() == "quarantined" or lead.blocked_reason:
             leads_skipped_quarantined += 1
             continue
-        packets = _packets_for_lead(lead, packets_by_id, cluster_packets)
+        packets = lead_packets.get(lead_id, [])
         if not packets:
             leads_with_no_packets += 1
         friction = friction_by_lead.get(lead.lead_id)
-        apply_to_lead(lead, packets, friction)
+        # FIX 3: derive the early signals from this lead's packets and
+        # pass them through apply_to_lead, so the correlation / velocity
+        # / phase bonuses actually fire. A measured EarlySignals supplied
+        # per lead (velocity, feud, credibility) wins; otherwise the
+        # derivation supplies surface count + phase from the packets
+        # plus the FIX 4c measured velocity pair for this lead.
+        early = early_by_lead.get(lead.lead_id)
+        if early is None:
+            ratio, z, verdict = _measured_velocity(lead.lead_id)
+            if verdict == "spiking":
+                leads_with_velocity_bonus += 1
+            if verdict == "undated":
+                velocity_undated_leads += 1
+            # Spillover: the widest event span covering any of this
+            # lead's packets; 0 when no event covers it. A supplied
+            # early_by_lead still wins (existing precedence) — the
+            # boost applies to the derived path only.
+            spill_surfaces = max(
+                (spillover_surfaces.get(p.packet_id, 0) for p in packets),
+                default=0,
+            )
+            own_surfaces = len({p.platform for p in packets})
+            if spill_surfaces > own_surfaces:
+                leads_with_spillover_boost += 1
+            early = derive_early_signals(
+                packets, velocity_ratio=ratio, velocity_z=z,
+                spillover_surfaces=spill_surfaces)
+        apply_to_lead(lead, packets, friction, early)
         flag_missing_evidence(lead, packets)
         updated[lead.lead_id] = to_dict(lead)
         leads_scored += 1
@@ -701,4 +888,9 @@ def run_scoring_stage(
         "bookmark_batches": len(bookmark_batches),
         "bookmark_batch_files": sorted(bookmark_batch_files),
         "bookmarks_skipped_no_url": bookmark_skipped_no_url,
+        "velocity_baseline": arrival_baseline,
+        "view_velocity_baseline": view_baseline,
+        "leads_with_velocity_bonus": leads_with_velocity_bonus,
+        "velocity_undated_leads": velocity_undated_leads,
+        "spillover_boosted_leads": leads_with_spillover_boost,
     }

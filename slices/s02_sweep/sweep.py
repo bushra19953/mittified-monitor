@@ -13,6 +13,13 @@ fail attribution are counted as blocked and written to ``blocked.jsonl``
 over the same data never re-stores a packet: ``packet_id`` is deduped
 against the store (tasks 13/18) before appending.
 
+BLOCKER 2 (2026-12-06): podcast intake is hard-capped per sweep
+(``[sweep] podcast_max_items_per_sweep``, default 5, shared across all
+podcast feeds in the pass) — the real corpus is <2% podcasts, so a
+single sweep can no longer flood the store with episodes. The cap is
+enforced here in the runner only; the scoring receipt rule for podcast
+packets is untouched.
+
 Post-pass wiring (tasks 2, 15, 19, 20): an adapter whose session expires
 raises ``SessionExpired`` (s01_foundation.sessions) and the runner
 switches that surface to its unauthenticated fallback plan instead of
@@ -74,6 +81,14 @@ except ImportError:
 
 SURFACES = ["youtube", "instagram", "news", "x", "facebook", "tiktok",
             "reddit", "podcasts"]
+
+# BLOCKER 2 (2026-12-06): hard per-sweep podcast intake budget. The real
+# corpus is <2% podcasts, but the live store is ~55% podcasts because 3
+# podcast RSS feeds x the per-surface cap could flood a sweep with up to
+# 600 episodes. 5 per sweep keeps podcast intake at corpus scale on a
+# normal sweep (~100-300 packets), so social/news packets dominate.
+# Shared across ALL podcast feeds in the pass, not per feed.
+DEFAULT_PODCAST_MAX_PER_SWEEP = 5
 
 
 @dataclass
@@ -336,6 +351,12 @@ class SweepReport:
     first_breaks_recorded: int = 0
     first_breaks_backfilled: int = 0
     attention_status: str = ""
+    # BLOCKER 2: podcast intake cap accounting for this pass — packets
+    # accepted from the podcasts surface, the cap in force, and packets
+    # returned by podcast adapters that the cap cut off before storage.
+    podcast_packets: int = 0
+    podcast_cap: int = 0
+    podcast_dropped_by_cap: int = 0
 
     @property
     def failed_surfaces(self) -> list[str]:
@@ -376,11 +397,18 @@ class SweepRunner:
                  scheduler=None, handle_states: list | None = None,
                  clip_cache_dir: str | None = None,
                  retention_days: int | None = None,
-                 raw_backup: bool = True):
+                 raw_backup: bool = True,
+                 podcast_max_items_per_sweep: int | None = None):
         from mittified_monitor.core.models import data_dir
 
         self.base = base or data_dir()
         self.config = config
+        # BLOCKER 2: hard per-sweep podcast intake budget (shared across
+        # all podcast feeds in the pass). Explicit arg wins, else
+        # [sweep] podcast_max_items_per_sweep from config, else the
+        # module default. 0 = no podcast packets at all.
+        self.podcast_max_items_per_sweep = self._resolve_podcast_cap(
+            podcast_max_items_per_sweep)
         self.max_items_per_surface = max_items_per_surface
         self.max_items_total = max_items_total
         self.time_budget_s = time_budget_s
@@ -529,6 +557,30 @@ class SweepRunner:
                 ledger, getattr(packet, "platform", "") or "", key, now)
             recorded += 1
         return recorded
+
+    def _resolve_podcast_cap(self, override: int | None) -> int:
+        """BLOCKER 2: the per-sweep podcast intake budget in force.
+
+        Explicit constructor arg wins; else ``[sweep]
+        podcast_max_items_per_sweep`` from the config in force (which
+        ``_resolve_config`` loads from ``<base>/config.ini`` when no
+        config was injected — so the production entry point picks the
+        key up with no code change there); else the module default.
+        Negative values clamp to 0 (podcasts off)."""
+        if override is not None:
+            try:
+                return max(0, int(override))
+            except (TypeError, ValueError):
+                return DEFAULT_PODCAST_MAX_PER_SWEEP
+        cfg = self._resolve_config()
+        if cfg is not None:
+            try:
+                return max(0, cfg.getint(
+                    "sweep", "podcast_max_items_per_sweep",
+                    fallback=DEFAULT_PODCAST_MAX_PER_SWEEP))
+            except Exception:
+                pass
+        return DEFAULT_PODCAST_MAX_PER_SWEEP
 
     def _surface_cap(self, surface: str) -> int:
         """Per-surface item cap, scaled by the surface's budget share.
@@ -978,6 +1030,11 @@ class SweepRunner:
         seen_sources: set[tuple] = set()
         total = 0
         accepted_packets = []
+        # BLOCKER 2: podcast intake budget shared across every podcast
+        # feed in this pass — the cap binds the whole surface, not one
+        # adapter, so 3 podcast RSS feeds cannot flood the store.
+        podcast_accepted = 0
+        report.podcast_cap = self.podcast_max_items_per_sweep
         # Task 48 wiring: when an attention map is in force, fast surfaces
         # poll first, so they are served before the total-item budget can
         # starve them. Stable sort keeps the configured order within an
@@ -1025,9 +1082,25 @@ class SweepRunner:
                 adapter, ctx, report, t0)
             if packets is None:
                 continue  # outcome already recorded (failed / expired)
+            # BLOCKER 2: the podcast cap binds on top of the per-surface
+            # cap and the total budget — a podcast adapter's poll is
+            # truncated to whatever podcast budget this pass has left.
+            # Packets past the cap slice are counted as dropped by the
+            # cap (never examined, never stored); the scoring receipt
+            # rule is untouched — capped-out episodes simply never enter
+            # the store, they are not scored differently.
+            cap = self._surface_cap(surface)
+            if surface == "podcasts":
+                remaining = max(
+                    0, self.podcast_max_items_per_sweep - podcast_accepted)
+                cap = min(cap, remaining)
+                report.podcast_dropped_by_cap += max(
+                    0, len(packets) - cap)
             accepted, total, accepted_now = self._accept_packets(
-                packets, self._surface_cap(surface), report, seen_ids,
+                packets, cap, report, seen_ids,
                 total, now)
+            if surface == "podcasts":
+                podcast_accepted += accepted
             accepted_packets.extend(accepted_now)
             # Task 48: newly accepted packets may break stories — record
             # first-breaks for any story key this sweep sees first.
@@ -1048,6 +1121,7 @@ class SweepRunner:
         self._run_discovery_cycle(accepted_packets, report, now)
         self._post_sweep(report, now)
         report.total_packets = total
+        report.podcast_packets = podcast_accepted
         # Task 48 proof surface: every outcome carries the attention
         # interval that was in force for its surface during this run.
         for outcome in report.outcomes:

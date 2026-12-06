@@ -69,10 +69,20 @@ that decides fallback eligibility still uses the raw normalized handle
 key: entities are normalize_entity-normalized, so that comparison must
 stay in the entity key space.
 Pure local computation on AssetPacket records (core.models). No network.
+
+Deterministic cluster ids (second-brain decision, 2026-12-06): a
+cluster's id is ``cluster-<sha256 hex>`` over its earliest primary
+URL — see deterministic_cluster_id(). The old index-based ids
+("cluster-001", ...) shifted on every rebuild, so the same story got
+a new lead_id and the scoring UPSERT treated it as a new lead. The
+entity+date alternative was rejected: the live store carries ~0
+packets with entities, so (entities, date bucket) would collapse
+distinct same-day entity-less stories onto one id.
 """
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -93,6 +103,24 @@ DEFAULT_FALLBACK_MIN_SHARED_CONTENT_TOKENS = 4
 # are outlet feeds, not creators, and are excluded from the same-creator
 # rule (see module docstring: the Dawn/Adil Raja false merge).
 SAME_CREATOR_PLATFORMS = frozenset({"youtube", "instagram", "tiktok", "facebook", "x"})
+
+# Deterministic cluster ids (second-brain decision, 2026-12-06): a
+# cluster's id is derived from its EARLIEST PRIMARY URL, not from its
+# position in the run — see deterministic_cluster_id(). The old
+# index-based ids ("cluster-001", ...) shifted on every rebuild
+# whenever a packet was added, removed, or reordered upstream, so the
+# same story got a new lead_id and the scoring UPSERT (keyed on
+# lead_id) treated it as a brand-new lead instead of updating the old
+# row. The entity+date alternative was rejected: the live store
+# carries ~0 packets with metrics["entities"], so entity sets are
+# empty (or just the creator-handle key) for nearly every cluster —
+# (entities, date bucket) would collapse distinct same-day
+# entity-less stories onto one id, and two stories by one creator on
+# one day would collide outright. The earliest primary URL is present
+# on every packet, unique per post, and immune to entity-extraction
+# drift; a growing story keeps its id because later packets never
+# change the earliest one.
+CLUSTER_ID_HASH_HEX_CHARS = 16  # 64 bits: ~1e-13 collision odds at 2k clusters
 
 # Small stopword set (English + Roman Urdu) so transcript overlap measures
 # content, not glue words.
@@ -200,6 +228,46 @@ def transcript_overlap(a: str, b: str) -> float:
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / len(ta | tb)
+
+
+def deterministic_cluster_id(member_packets: list[AssetPacket]) -> str:
+    """Content-derived cluster id (second-brain decision, 2026-12-06).
+
+    The id is ``cluster-<sha256 hex>`` over the cluster's EARLIEST
+    PRIMARY URL — the source_url of the earliest member packet by
+    (captured_at, packet_id), the same ordering ``earliest_receipt``
+    uses, so the id names the story's origin packet. Two clusters get
+    the same id if and only if they share that origin packet (a URL
+    names one post, so two different stories never share one), and
+    the id is stable across rebuilds, input reorderings, entity
+    drift, and story growth: adding later receipts never changes the
+    earliest packet. An earliest packet with an empty source_url falls
+    back to its packet_id (unique per packet, stable across runs).
+    The URL is hashed verbatim (stripped): the same packet always
+    carries the same source_url string from its adapter, so no
+    canonicalization is needed — but two different URL strings for
+    the same post (e.g. with vs without tracking params) would yield
+    different ids; that is an upstream adapter concern, not one this
+    function can resolve without risking false merges.
+
+    An empty member list hashes the empty key; it never occurs in
+    practice (cluster_packets and the merge helpers never emit an
+    empty cluster), but the function stays total so a re-key pass
+    cannot crash on one.
+    """
+    earliest: AssetPacket | None = None
+    for packet in member_packets:
+        if earliest is None or (packet.captured_at or "", packet.packet_id) < (
+            earliest.captured_at or "",
+            earliest.packet_id,
+        ):
+            earliest = packet
+    if earliest is None:
+        key = ""
+    else:
+        key = (earliest.source_url or "").strip() or earliest.packet_id
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"cluster-{digest[:CLUSTER_ID_HASH_HEX_CHARS]}"
 
 
 def cluster_packets(
@@ -344,7 +412,7 @@ def cluster_packets(
         groups.setdefault(find(i), []).append(i)
 
     clusters: list[Cluster] = []
-    for idx, members in enumerate(sorted(groups.values(), key=lambda g: min(g))):
+    for members in sorted(groups.values(), key=lambda g: min(g)):
         member_packets = [packets[i] for i in members]
         entities = sorted(set().union(*[ent_sets[i] for i in members])) if members else []
         first_seen = min(
@@ -352,7 +420,7 @@ def cluster_packets(
         )
         clusters.append(
             Cluster(
-                cluster_id=f"cluster-{idx + 1:03d}",
+                cluster_id=deterministic_cluster_id(member_packets),
                 packet_ids=[p.packet_id for p in member_packets],
                 entities=entities,
                 first_seen_at=first_seen,

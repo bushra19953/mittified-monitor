@@ -295,7 +295,7 @@ drama source).
 ## SOP items that cannot be built as written
 
 - **Task 13, "zero constant babysitting"**: the runner is fully
-  unattended for one pass, but the daily trigger itself is Windows Task
+  unattended for one pass, but the scheduled trigger itself is Windows Task
   Scheduler XML — owned by slice s10 (packaging). Until s10 lands, the
   runner must be invoked manually or by an existing scheduled task.
 - **Task 12, mirror fallback for Instagram/X/Facebook**: the resolver is

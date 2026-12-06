@@ -223,13 +223,14 @@ def test_greenlit_feed_quarantines_blocked_lead():
 def test_admit_cluster_passes_and_fails():
     cluster = Cluster(cluster_id="cluster-001", packet_ids=["p1", "p2"])
     packets = [
-        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"]),
+        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"], kind="clip"),
         pkt(
             "p2",
             "CreatorBeta response",
             ["CreatorBeta"],
             platform="instagram",
             handle="CreatorBeta",
+            kind="clip",
         ),
     ]
     assert admit_cluster(cluster, packets).passed
@@ -241,18 +242,20 @@ def test_admit_cluster_passes_and_fails():
 
 def test_context_from_packets_derives_counts_and_receipts():
     packets = [
-        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"]),
+        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"], kind="clip"),
         pkt(
             "p2",
             "CreatorBeta response",
             ["CreatorBeta"],
             platform="instagram",
             handle="CreatorBeta",
+            kind="clip",
         ),
         pkt(
             "p3",
             "CreatorAlpha follow up deleted",
             ["CreatorAlpha"],
+            kind="clip",
             metrics={"deleted": True},
         ),
     ]
@@ -324,6 +327,19 @@ def test_context_from_packets_reel_with_url_is_video_receipt():
     assert c.has_primary_receipt
     assert c.receipt_kinds == ["video"]
     assert quarantine_gate(c).passed
+
+
+def test_context_from_packets_plain_post_with_url_is_no_receipt():
+    """FIX 2 (2026-12-06): a plain text post with a URL is rumor, not a
+    video receipt — the scorer (s08 evidence.classify_packet_evidence)
+    treats posts as rumor, so the gates must not admit on them."""
+    post = pkt("p1", "text-only post", ["CreatorAlpha"], kind="post")
+    c = context_from_packets([post])
+    assert not c.has_primary_receipt
+    assert c.receipt_kinds == []
+    v = quarantine_gate(c)
+    assert not v.passed
+    assert v.blocked_reason == "no_primary_receipt_quarantine"
 
 
 def test_context_from_packets_podcast_and_reel_without_url_no_receipt():

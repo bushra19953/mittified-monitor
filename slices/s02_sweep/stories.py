@@ -1,11 +1,10 @@
 """Stories adapters — Instagram + Facebook (SOP tasks 45, 52).
 
 VERDICT 2026-12-06: BOTH SURFACES ARE BLOCKED for fully automated,
-no-login collection. Nothing in this module is wired into the sweep
-(the coordinator must NOT wire it until an unblock is proven live);
-the adapters exist so the verdict is encoded in code, the mapping is
-regression-tested offline, and a future unblock is a config flip,
-not a rewrite.
+no-login collection. The adapters below are WIRED into the sweep
+(``__main__._run_sweep``): with no session file they run anonymous
+and the verdict holds (login-gated, no packets); with the logged-in
+session file present (Bushra's pick, below) they run logged-in.
 
 SESSION UNBLOCK (Bushra's pick, 2026-12-06): a logged-in session IS
 now allowed for IG/FB stories — an isolated, read-only Playwright
@@ -18,9 +17,9 @@ state. The session is READ-ONLY (never written, never a post/follow/
 profile change) and HALTS the adapter on the first captcha or 429 —
 no retry, no evasion. When no session file exists the adapters keep
 their anonymous behaviour exactly (the verdict above still holds
-for the anonymous path). NOT WIRED into the sweep by this change:
-the coordinator wires it after the human one-time login creates the
-real file — see ``sessions.py`` for the steps. TikTok stories stay
+for the anonymous path). WIRED into the sweep (``__main__._run_sweep``
+resolves the session from config and passes it to the builders;
+None = anonymous). TikTok stories stay
 login-free and are never touched by the session path.
 
 Instagram — BLOCKED (login-gated), proven live 2026-12-06, this VM:
@@ -195,6 +194,7 @@ from mittified_monitor.core.models import AssetPacket, utcnow
 try:
     from s02_sweep.sessions import (
         SessionBrowser,
+        SessionFileError,
         apply_session_cookies_to_loader,
         is_halt_exception,
         load_session_state,
@@ -202,6 +202,7 @@ try:
 except ImportError:  # noqa: E402
     from sessions import (  # noqa: E402
         SessionBrowser,
+        SessionFileError,
         apply_session_cookies_to_loader,
         is_halt_exception,
         load_session_state,
@@ -248,6 +249,90 @@ def _packet_id_for(platform: str, media_id: str) -> str:
         f"{platform}|story|{media_id}".encode("utf-8")).hexdigest()
     prefix = "ig" if platform == "instagram" else "fb"
     return f"{prefix}-story-{int(digest[:12], 16) % 10**10:010d}"
+
+
+# --- mobile-API story transport (2026-12-06) ---------------------------
+#
+# instaloader's get_stories uses the web ``graphql/query`` endpoint,
+# which from this VM returns the 627KB HTML app shell (HTTP 200,
+# text/html) for every request — with session cookies, XHR/CSRF/app-id
+# headers, even with an lsd token — so its JSON parse fails and every
+# call raises ConnectionException. The mobile
+# ``i.instagram.com/api/v1/feed/reels_media/`` endpoint answers real
+# JSON with the same session (verified live 2026-12-06: status ok),
+# so the session path uses it instead. The anonymous path still goes
+# through instaloader and raises LoginRequiredException, unchanged.
+
+_MOBILE_APP_ID = "124024574287414"
+_MOBILE_USER_AGENT = (
+    "Instagram 320.0.0.0.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X; "
+    "en_US; en-US; scale=3.00; 1170x2532; 123456789) AppleWebKit/420+")
+_MOBILE_REELS_URL = "https://i.instagram.com/api/v1/feed/reels_media/"
+
+
+class _MobileStoryItem:
+    """Light StoryItem-shaped view of one mobile-API story item dict.
+
+    Carries exactly the attributes :func:`storyitem_to_packet`
+    reads (mediaid, date_utc, expiring_utc, is_video, shortcode,
+    caption), so the packet mapping is shared with the instaloader
+    path. Mobile item ids are ``<mediaid>_<userid>``; the media id
+    is the part before the underscore.
+    """
+
+    def __init__(self, raw: dict):
+        self.mediaid = str(raw.get("id", "") or "").split("_")[0]
+        taken = raw.get("taken_at")
+        self.date_utc = (
+            datetime.fromtimestamp(taken, tz=timezone.utc)
+            if isinstance(taken, (int, float)) else None)
+        expiring = raw.get("expiring_at")
+        self.expiring_utc = (
+            datetime.fromtimestamp(expiring, tz=timezone.utc)
+            if isinstance(expiring, (int, float)) else None)
+        self.is_video = raw.get("media_type") == 2
+        self.shortcode = None
+        caption = raw.get("caption")
+        if isinstance(caption, dict):
+            self.caption = str(caption.get("text", "") or "")
+        elif isinstance(caption, str):
+            self.caption = caption
+        else:
+            self.caption = ""
+        self.pcaption = ""
+
+
+class _MobileStory:
+    """One reel from the mobile API: ``get_items()`` yields items."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def get_items(self):
+        yield from self._items
+
+
+def mobile_reels_to_stories(data: dict) -> list[_MobileStory]:
+    """Mobile ``reels_media`` response -> story objects.
+
+    One story per reel that carries at least one usable item
+    (an item with a media id). Empty / malformed responses give [].
+    """
+    stories: list[_MobileStory] = []
+    reels = data.get("reels") if isinstance(data, dict) else None
+    if not isinstance(reels, dict):
+        return stories
+    for reel in reels.values():
+        items = []
+        for raw in (reel or {}).get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = _MobileStoryItem(raw)
+            if item.mediaid:
+                items.append(item)
+        if items:
+            stories.append(_MobileStory(items))
+    return stories
 
 
 def _iso(value) -> str:
@@ -342,6 +427,11 @@ class InstagramStoriesAdapter:
     """
 
     surface = "instagram"
+    # Runner dedupe key (sweep.py): the posts adapter's source is the
+    # surface name, so the stories adapter needs its own key or the
+    # runner would skip it as the same feed — same pattern as
+    # tiktok_stories.py's feed_url = "tiktok-stories".
+    feed_url = "instagram-stories"
 
     def __init__(self, handles, loader=None, sleep=None,
                  min_interval_s: float = 2.0, session_state=None,
@@ -404,7 +494,10 @@ class InstagramStoriesAdapter:
             return []
         if self._loader is None:
             try:
-                from instagram import InstaloaderLoader
+                try:
+                    from instagram import InstaloaderLoader
+                except ImportError:  # noqa: E402 — production context
+                    from s02_sweep.instagram import InstaloaderLoader
                 self._loader = _RealStoriesLoader(
                     InstaloaderLoader(),
                     session_state=self._session_state)
@@ -477,6 +570,14 @@ class _RealStoriesLoader:
     first handle and re-checked in :meth:`get_stories`), so
     ``get_stories`` runs logged-in instead of raising
     LoginRequiredException. The file itself is never written.
+
+    Transport note (2026-12-06): a logged-in ``get_stories`` does
+    NOT use instaloader's own call — its web ``graphql/query``
+    endpoint returns the HTML app shell from this VM, so it can
+    never parse. It uses the mobile ``reels_media`` API instead
+    (same session cookies, Instagram iOS app headers; verified live:
+    status ok). Without a session it still delegates to instaloader
+    and raises LoginRequiredException, unchanged.
     """
 
     def __init__(self, base, session_state=None):
@@ -503,7 +604,15 @@ class _RealStoriesLoader:
 
         Returns the number of cookies applied (0 when no session
         is configured). Raises SessionFileError when the loader
-        exposes no cookie jar.
+        exposes no cookie jar, or when the session file records no
+        ``username``: instaloader counts a session as logged in only
+        when ``context.username`` is set, and its ``get_stories``
+        is ``@_requires_login`` — cookies alone leave the gate
+        closed and every call raises LoginRequiredException before
+        any request is made. The username must be recorded in the
+        storage-state file (top-level ``username``); it is never
+        guessed here, and a missing one trips the adapter's breaker
+        instead of silently polling anonymously.
         """
         state = session_state if session_state is not None \
             else self._session_state
@@ -511,14 +620,84 @@ class _RealStoriesLoader:
             return 0
         loader = self._ensure_instaloader()
         count = apply_session_cookies_to_loader(loader, state)
+        username = getattr(state, "username", None)
+        if not username:
+            raise SessionFileError(
+                "session file records no 'username': instaloader "
+                "needs the account handle to count the session as "
+                "logged in; record it as top-level 'username' in "
+                "the storage-state file")
+        loader.context.username = username
         self._session_applied = True
         return count
+
+    def _mobile_headers(self) -> dict:
+        """Headers the mobile stories API expects (verified live)."""
+        device_id = ""
+        if self._session_state is not None:
+            for cookie in self._session_state.cookies:
+                if cookie.name == "ig_did" and cookie.value:
+                    device_id = cookie.value
+                    break
+        headers = {
+            "User-Agent": _MOBILE_USER_AGENT,
+            "X-IG-App-ID": _MOBILE_APP_ID,
+            "X-IG-Connection-Type": "WIFI",
+            "Accept-Language": "en-US",
+            "Accept": "application/json",
+        }
+        if device_id:
+            headers["X-IG-Device-ID"] = device_id
+        return headers
+
+    def _fetch_mobile_stories(self, userids):
+        """Stories for user ids via the mobile ``reels_media`` API.
+
+        Raises the same exception types the adapter already handles:
+        LoginRequiredException when the session is refused, the
+        halt-named TooManyRequestsException on a 429, and
+        ConnectionException for transport / malformed responses.
+        """
+        from instaloader import (ConnectionException,
+                                 LoginRequiredException,
+                                 TooManyRequestsException)
+
+        loader = self._ensure_instaloader()
+        session = loader.context._session
+        try:
+            resp = session.get(
+                _MOBILE_REELS_URL,
+                params={"reel_ids": json.dumps(
+                    [str(u) for u in userids])},
+                headers=self._mobile_headers(), timeout=30)
+        except Exception as exc:
+            raise ConnectionException(
+                f"reels_media request failed: {exc}") from exc
+        if resp.status_code == 429:
+            raise TooManyRequestsException("reels_media HTTP 429")
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise ConnectionException(
+                f"reels_media returned non-JSON: {exc}") from exc
+        if not isinstance(data, dict) or data.get("status") != "ok":
+            msg = str(data.get("message", "")
+                      if isinstance(data, dict) else "")
+            if ("login" in msg.lower()
+                    or resp.status_code in (401, 403)):
+                raise LoginRequiredException(
+                    f"reels_media refused: {msg}")
+            raise ConnectionException(
+                f"reels_media status={data.get('status')}: {msg}")
+        return mobile_reels_to_stories(data)
 
     def get_stories(self, userids):
         loader = self._ensure_instaloader()
         if self._session_state is not None \
                 and not self._session_applied:
             self.apply_session()
+        if self._session_applied:
+            return self._fetch_mobile_stories(userids)
         return loader.get_stories(userids=userids)
 
 
@@ -663,11 +842,17 @@ class FacebookStoriesAdapter:
     """
 
     surface = "facebook"
+    # Runner dedupe key (sweep.py) — see InstagramStoriesAdapter
+    # above; the posts adapter's source is the surface name.
+    feed_url = "facebook-stories"
 
     def __init__(self, pages=None, opener=None, sleep=None,
                  min_interval_s: float = 2.0, session_state=None,
                  browser=None, browser_factory=None):
-        from facebook import DEFAULT_PAGES, page_url
+        try:
+            from facebook import DEFAULT_PAGES, page_url
+        except ImportError:  # noqa: E402 — production context
+            from s02_sweep.facebook import DEFAULT_PAGES, page_url
 
         self.pages = [p for p in (pages or list(DEFAULT_PAGES)) if p]
         self._page_url = page_url
@@ -715,7 +900,11 @@ class FacebookStoriesAdapter:
         self._last_fetch = time.monotonic()
 
     def poll(self, ctx) -> list[AssetPacket]:
-        from facebook import FacebookBlockedError, _default_opener
+        try:
+            from facebook import FacebookBlockedError, _default_opener
+        except ImportError:  # noqa: E402 — production context
+            from s02_sweep.facebook import (
+                FacebookBlockedError, _default_opener)
 
         now = ctx.now or utcnow() if ctx is not None else utcnow()
         self.empty_buckets = []
@@ -804,11 +993,10 @@ def build_instagram_stories_adapters(config, loader=None,
     adapter). Empty -> []. ``session_state`` is a
     :class:`sessions.SessionState` (or a storage_state.json path);
     None keeps the adapter anonymous. It is NOT auto-resolved from
-    config here — the coordinator calls
+    config here — ``__main__._run_sweep`` calls
     ``sessions.session_state_from_config(config)`` and passes the
-    result in. NOT WIRED into the sweep: wire only after the human
-    one-time login has created the real session file (see
-    ``sessions.py``).
+    result in (the sweep wires these builders: session when the
+    file exists, anonymous otherwise).
     """
     handles: list[str] = []
     try:
@@ -833,15 +1021,18 @@ def build_facebook_stories_adapters(config, opener=None,
     Reads ``[facebook] pages`` (same Pages as the posts adapter).
     ``session_state`` is a :class:`sessions.SessionState` (or a
     storage_state.json path); None keeps the adapter anonymous. It
-    is NOT auto-resolved from config here — the coordinator calls
-    ``sessions.session_state_from_config(config)`` and passes the
-    result in. NOT WIRED into the sweep: story CONTENT is
+    is NOT auto-resolved from config here — ``__main__._run_sweep``
+    calls ``sessions.session_state_from_config(config)`` and passes
+    the result in (the sweep wires these builders: session when the
+    file exists, anonymous otherwise). Story CONTENT stays
     login-blocked anonymously (see module docstring) — the adapter
     can only record presence (``live_buckets``), never packets,
-    until the human one-time login has created the real session
-    file (see ``sessions.py``).
+    until the session file exists.
     """
-    from facebook import pages_from_config
+    try:
+        from facebook import pages_from_config
+    except ImportError:  # noqa: E402 — production context
+        from s02_sweep.facebook import pages_from_config
 
     pages = pages_from_config(config)
     if not pages:

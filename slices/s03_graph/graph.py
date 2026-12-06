@@ -28,6 +28,11 @@ from mittified_monitor.core.store import JsonlStore
 
 from .discovery import extract_description_credits, extract_mentions
 from .entities import enrich_packets
+from .identity import (
+    attach_aliases,
+    normalize_handle,
+    resolve_creators,
+)
 
 # --- task 21: edge bump weights per interaction kind -------------------------
 BUMP_WEIGHTS = {
@@ -73,6 +78,12 @@ class LivingGraph:
         # to re-run: a second pass skips already-applied packets instead
         # of bumping the same edges a second time.
         self.processed_packet_ids: set[str] = set()
+        # Merge evidence per canonical creator id, as recorded by
+        # resolve_creators ({"signal": ..., "detail": ...} entries).
+        # Persisted in the snapshot so the stored graph carries the
+        # proof for every merged node; recomputed from the full corpus
+        # on every graph run, so a re-run overwrites it wholesale.
+        self.identity_evidence: dict[str, list[dict]] = {}
         # Timestamp decay was last applied. Decay is incremental: each pass
         # only ages the interval since the previous pass (or since the edge's
         # last bump, whichever is later), so calling decay() twice for the
@@ -226,6 +237,7 @@ class LivingGraph:
             "at": utcnow(),
             "last_decay_at": self._last_decay_at,
             "processed_packet_ids": sorted(self.processed_packet_ids),
+            "identity_evidence": self.identity_evidence,
             "nodes": [to_dict(n) for n in self.nodes.values()],
             "edges": [to_dict(e) for e in self.edges.values()],
         })
@@ -240,11 +252,136 @@ class LivingGraph:
         latest = snapshots[-1]
         graph._last_decay_at = latest.get("last_decay_at")
         graph.processed_packet_ids = set(latest.get("processed_packet_ids") or [])
+        graph.identity_evidence = latest.get("identity_evidence") or {}
         for raw in latest.get("nodes", []):
             graph.nodes[raw["node_id"]] = from_dict(GraphNode, raw)
         for raw in latest.get("edges", []):
             graph.edges[(raw["src"], raw["dst"])] = from_dict(GraphEdge, raw)
         return graph
+
+
+# --- creator-identity wiring (graph-stage unification) ----------------------
+# resolve_creators lives in the gates stage's memory today; the stored
+# graph still holds one node per raw handle. These helpers fold the
+# stored nodes into canonical identity nodes so graph_state.jsonl holds
+# one merged node per creator, with per-platform aliases.
+
+# State precedence when two nodes merge: probation is owned by
+# ProbationWatchlist and must never be lost to a colder state.
+_STATE_RANK = {"cold": 0, "demoted": 1, "active": 2, "probation": 3}
+
+
+def group_to_canonical_map(identities) -> dict:
+    """{(platform, normalized handle) -> canonical_id} for every
+    resolved alias. The key space matches resolve_creators' grouping:
+    platform lowercased, handle passed through identity.normalize_handle
+    (separators removed), so a packet's (platform, creator_handle) looks
+    its canonical id up directly."""
+    mapping: dict = {}
+    for canonical_id, identity in (identities or {}).items():
+        for platform, handles in (identity.aliases or {}).items():
+            for raw in handles:
+                key = (platform, normalize_handle(str(raw)))
+                if key[1]:
+                    mapping.setdefault(key, canonical_id)
+    return mapping
+
+
+def migrate_nodes_to_identities(graph: "LivingGraph", identities) -> dict:
+    """Re-key packet-derived graph nodes to resolved canonical ids.
+
+    A node migrates only when it is a packet creator: it carries at
+    least one alias (platform -> raw handle, written by the packet loop)
+    and every alias maps to the SAME canonical id through
+    group_to_canonical_map. Mention-only nodes (aliases == {}) are left
+    alone — folding mention spellings into identities is the gates
+    stage's in-memory job (_fold_mention_nodes), not a graph-store
+    rewrite. A node whose aliases disagree (two identities) or resolve
+    nowhere (packets pruned from the store) is left alone and reported
+    under ``unresolved_nodes`` rather than guessed.
+
+    Merging keeps the newest last_seen_at, the highest-ranked state,
+    the max subscribers / baseline views, and the union of aliases
+    (the canonical node's alias wins a per-platform conflict — it was
+    written deterministically by attach_aliases). Edge endpoints are
+    remapped to canonical ids; parallel edges created by the remap sum
+    their weights (latest last_bump_at wins); self-loops created by the
+    remap are dropped. Idempotent: after migration every packet node
+    maps to itself, so a second call is a no-op.
+    """
+    mapping = group_to_canonical_map(identities)
+    moves: dict[str, str] = {}
+    unresolved: list[str] = []
+    for node_id, node in graph.nodes.items():
+        aliases = node.aliases or {}
+        if not aliases:
+            continue
+        targets = set()
+        for platform, raw in aliases.items():
+            target = mapping.get((platform, normalize_handle(str(raw))))
+            if target:
+                targets.add(target)
+        if not targets or len(targets) > 1:
+            unresolved.append(node_id)
+        elif next(iter(targets)) != node_id:
+            moves[node_id] = next(iter(targets))
+
+    if not moves:
+        return {"nodes_merged": 0, "nodes_created": 0, "edges_remapped": 0,
+                "edges_merged": 0, "edges_dropped": 0,
+                "unresolved_nodes": unresolved}
+
+    nodes_created = 0
+    for old_id, canonical_id in moves.items():
+        old = graph.nodes.pop(old_id)
+        target = graph.nodes.get(canonical_id)
+        if target is None:
+            target = GraphNode(node_id=canonical_id,
+                               canonical_name=old.canonical_name,
+                               subscribers=old.subscribers,
+                               baseline_median_views=old.baseline_median_views,
+                               state=old.state,
+                               last_seen_at=old.last_seen_at)
+            graph.add_node(target)
+            nodes_created += 1
+        else:
+            if _parse_ts(old.last_seen_at) > _parse_ts(target.last_seen_at):
+                target.last_seen_at = old.last_seen_at
+            if _STATE_RANK.get(old.state, 0) > _STATE_RANK.get(target.state, 0):
+                target.state = old.state
+            target.subscribers = max(target.subscribers, old.subscribers)
+            target.baseline_median_views = max(
+                target.baseline_median_views, old.baseline_median_views)
+        for platform, raw in (old.aliases or {}).items():
+            target.aliases.setdefault(platform, raw)
+
+    new_edges: dict = {}
+    remapped = 0
+    merged = 0
+    dropped = 0
+    for (src, dst), edge in graph.edges.items():
+        new_src = moves.get(src, src)
+        new_dst = moves.get(dst, dst)
+        if new_src == new_dst:
+            dropped += 1
+            continue
+        if new_src != src or new_dst != dst:
+            remapped += 1
+        key = (new_src, new_dst)
+        existing = new_edges.get(key)
+        if existing is None:
+            new_edges[key] = GraphEdge(src=new_src, dst=new_dst,
+                                       weight=edge.weight,
+                                       last_bump_at=edge.last_bump_at)
+        else:
+            existing.weight = round(existing.weight + edge.weight, 3)
+            if _parse_ts(edge.last_bump_at) > _parse_ts(existing.last_bump_at):
+                existing.last_bump_at = edge.last_bump_at
+            merged += 1
+    graph.edges = new_edges
+    return {"nodes_merged": len(moves), "nodes_created": nodes_created,
+            "edges_remapped": remapped, "edges_merged": merged,
+            "edges_dropped": dropped, "unresolved_nodes": unresolved}
 
 
 # --- pipeline stage: packets -> living graph ----------------------------------
@@ -266,12 +403,22 @@ def run_graph_stage(base: str | None = None) -> dict:
     """Stage 2 of the end-to-end pipeline: build the living graph from
     captured packets.
 
-    Reads AssetPackets from ``packets.jsonl`` in ``base``, adds one node
-    per distinct ``creator_handle`` (``canonical_name`` = handle), bumps
-    co-mention edges for @mentions and description credits found in each
-    packet's text (plus a ``description`` entry in ``metrics`` where an
-    adapter stored one), then runs one tick (30-day decay + active-slot
-    re-earn) and saves the snapshot with ``LivingGraph.save(base)``.
+    Reads AssetPackets from ``packets.jsonl`` in ``base``, resolves them
+    into creator identities (``identity.resolve_creators``), and stores
+    ONE node per creator keyed by the identity's canonical id
+    (normalized handle) with per-platform aliases — so YouTube
+    "Mitti Fied" and Instagram "@mittified" are one ``mittified``
+    node, not two. Nodes already stored under raw handles are folded
+    into their canonical node (edges remapped, weights merged), and
+    each merge's evidence is persisted in the snapshot as
+    ``identity_evidence``. Mention-derived nodes are NOT folded here:
+    they carry no aliases, so migration leaves them alone, and the
+    gates stage keeps folding them in memory (_fold_mention_nodes).
+    Co-mention edges are bumped for @mentions and description credits
+    found in each packet's text (plus a ``description`` entry in
+    ``metrics`` where an adapter stored one), then one tick runs
+    (30-day decay + active-slot re-earn) and the snapshot is saved
+    with ``LivingGraph.save(base)``.
 
     Safe to re-run: the graph is loaded first, nodes are keyed by handle
     so re-import never duplicates them, and packet ids already applied
@@ -335,6 +482,34 @@ def run_graph_stage(base: str | None = None) -> dict:
 
     enriched_store = JsonlStore(ENRICHED_PACKETS_STORE, base=base)
 
+    # Creator-identity wiring: resolve the full corpus into one
+    # identity per real person, attach the canonical nodes with their
+    # per-platform aliases, then fold the stored raw-handle nodes into
+    # those canonical nodes (edges remapped). From here on the stored
+    # graph holds one merged node per creator; the gates stage keeps
+    # consuming the same resolved identities in memory, unchanged.
+    identities = resolve_creators(parsed)
+    # Curated aliases (second-brain list, 2026-12-06): fold the machine
+    # identities into the hand-checked groups — Rajab Butt's three
+    # platform identities become one; Maaz family stays linked, never
+    # merged. Runs before attach_aliases so the stored nodes carry the
+    # curated canonical ids.
+    from s03_graph.curated_aliases import merge_with_machine_identities
+
+    # materialize_curated_only=False: the graph stores nodes only for
+    # creators actually in the packets — the default (True) would
+    # sprout one node per curated group even on an empty store.
+    identities, curated_report = merge_with_machine_identities(
+        identities, materialize_curated_only=False)
+    attach_aliases(graph, identities)
+    migration_report = migrate_nodes_to_identities(graph, identities)
+    group_to_canonical = group_to_canonical_map(identities)
+    graph.identity_evidence = {
+        canonical_id: [dict(entry) for entry in identity.evidence]
+        for canonical_id, identity in identities.items()
+        if identity.evidence
+    }
+
     for packet in parsed:
         packet = enriched[packet.packet_id]
         handle = (packet.creator_handle or "").strip()
@@ -342,16 +517,23 @@ def run_graph_stage(base: str | None = None) -> dict:
             continue  # already applied — re-run safe, no double bump
         at = packet.captured_at or utcnow()
 
-        node = graph.nodes.get(handle)
+        platform_key = (packet.platform or "").strip().lower() or "unknown"
+        canonical_id = group_to_canonical.get(
+            (platform_key, normalize_handle(handle)))
+        node_id = canonical_id or handle
+        node = graph.nodes.get(node_id)
         if node is None:
-            node = GraphNode(node_id=handle, canonical_name=handle,
+            node = GraphNode(node_id=node_id, canonical_name=handle,
                              last_seen_at=at)
             graph.add_node(node)
         elif at and (not node.last_seen_at
                      or _parse_ts(at) > _parse_ts(node.last_seen_at)):
             node.last_seen_at = at
         if packet.platform:
-            node.aliases[packet.platform] = handle
+            # Canonical nodes already carry the deterministic alias
+            # from attach_aliases (smallest raw spelling); never
+            # overwrite it with a later packet's spelling.
+            node.aliases.setdefault(packet.platform, handle)
 
         # FIX 1: count the distinct entity keys this packet carries
         # (report only — the graph itself takes no entity nodes/edges).
@@ -374,7 +556,7 @@ def run_graph_stage(base: str | None = None) -> dict:
             if name not in graph.nodes:
                 graph.add_node(GraphNode(node_id=name, canonical_name=name,
                                          last_seen_at=at))
-            graph.bump(handle, name, "co-mention", at)
+            graph.bump(node_id, name, "co-mention", at)
             edges_bumped += 1
 
         graph.processed_packet_ids.add(packet.packet_id)
@@ -395,5 +577,10 @@ def run_graph_stage(base: str | None = None) -> dict:
         "edges_bumped": edges_bumped,
         "packets_enriched": packets_enriched,
         "entities_found": len(entities_found),
+        "identities_resolved": len(identities),
+        "nodes_merged": migration_report["nodes_merged"],
+        "edges_remapped": migration_report["edges_remapped"],
+        "identity_evidence": len(graph.identity_evidence),
+        "curated_aliases": curated_report,
         "tick": tick_report,
     }

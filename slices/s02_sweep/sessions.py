@@ -60,6 +60,7 @@ TikTok stories stay login-free and are never touched by this module.
 
 from __future__ import annotations
 
+import json
 import os
 
 # Dual import context: under `python -m mittified_monitor` the
@@ -173,6 +174,13 @@ def load_session_state(path: str) -> "SessionState":
     the file is not storage-state JSON (wrong extension, bad JSON,
     missing top-level ``cookies`` key). The file is read once into
     memory; nothing here ever writes it back.
+
+    The file MAY carry a top-level ``username`` (the account handle
+    the cookies belong to). Instaloader's stories path refuses to
+    run without a logged-in username — cookies alone leave
+    ``context.username`` empty and ``get_stories`` raises
+    LoginRequiredException before any request. ``SessionState.username``
+    is that handle (None when the file does not record it).
     """
     try:
         jar = ReadOnlyCookieJar.load(path)
@@ -180,7 +188,15 @@ def load_session_state(path: str) -> "SessionState":
         raise
     except ValueError as exc:
         raise SessionFileError(str(exc)) from exc
-    return SessionState(path, jar)
+    username = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        raw = data.get("username") if isinstance(data, dict) else None
+        username = str(raw).strip() or None if raw is not None else None
+    except Exception:
+        username = None
+    return SessionState(path, jar, username=username)
 
 
 def session_state_from_config(config=None,
@@ -236,9 +252,15 @@ class SessionState:
     There is intentionally no save / set / clear method.
     """
 
-    def __init__(self, path: str, jar: ReadOnlyCookieJar):
+    def __init__(self, path: str, jar: ReadOnlyCookieJar,
+                 username: str | None = None):
         self.path = str(path)
         self._jar = jar
+        # Account handle the cookies belong to (top-level 'username'
+        # in the storage-state file; None when not recorded). The IG
+        # stories loader needs this: instaloader counts a session as
+        # logged in only when context.username is set.
+        self.username = username
 
     @classmethod
     def load(cls, path: str) -> "SessionState":

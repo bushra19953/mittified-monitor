@@ -129,9 +129,10 @@ def _run_sweep() -> int:
         # Comments + stories (2026-12-06 workstream): proven adapters
         # run in the SAME runner pass, after the post/clip adapters, so
         # the YouTube comments adapter can read this pass's fresh video
-        # ids from the store at poll time. IG/FB stories are NOT wired:
-        # both are server-side login-gated (proven twice, firsthand) and
-        # their adapters yield no packets. Reddit comments run after the
+        # ids from the store at poll time. IG/FB stories run here too,
+        # with the isolated read-only session when its file exists and
+        # anonymously otherwise (their content is login-gated without
+        # it — proven twice, firsthand). Reddit comments run after the
         # runner (collect function, explicit dedupe) — see below.
         from mittified_monitor.core.store import JsonlStore as _JsonlStore
 
@@ -168,6 +169,24 @@ def _run_sweep() -> int:
                     if h.strip()]
                 adapters.append(TikTokStoriesAdapter(
                     handles=_tt_handles or None))
+        # IG/FB stories (Bushra's pick, 2026-12-06): the isolated
+        # read-only session is resolved once from config ([sessions]
+        # storage_state under the data dir) and passed to both
+        # builders; None when the file does not exist yet, so the
+        # adapters keep their anonymous behaviour until the human
+        # one-time login creates it (see
+        # slices/s02_sweep/create_session.py). The sweep itself never
+        # logs in and never writes the session file.
+        from s02_sweep.sessions import session_state_from_config
+        from s02_sweep.stories import (
+            build_facebook_stories_adapters,
+            build_instagram_stories_adapters)
+
+        _stories_session = session_state_from_config(cfg, base)
+        adapters += build_instagram_stories_adapters(
+            cfg, session_state=_stories_session)
+        adapters += build_facebook_stories_adapters(
+            cfg, session_state=_stories_session)
     # Sweep caps come from config.ini [sweep] (defaults match the
     # SweepRunner defaults) so the total budget grows with the feed set
     # instead of starving later feeds on a fresh dir.
@@ -221,7 +240,8 @@ def _run_sweep() -> int:
             f"{p}/{k}": _after_counts.get((p, k), 0)
             - _before_counts.get((p, k), 0)
             for (p, k) in (("youtube", "comment"), ("tiktok", "comment"),
-                           ("reddit", "comment"), ("tiktok", "story"))}
+                           ("reddit", "comment"), ("tiktok", "story"),
+                           ("instagram", "story"), ("facebook", "story"))}
         print("comments+stories landed: " + ", ".join(
             f"{k}={v}" for k, v in _landed.items()))
     for outcome in report.outcomes:
@@ -354,11 +374,14 @@ def _run_pipeline() -> int:
     # The stage writes one audit row per cluster evaluated to
     # gated_stories.jsonl (it writes no clusters.jsonl store); leads are
     # counted by latest row per lead_id because later stages append
-    # updated Lead rows to the same append-only store.
+    # updated Lead rows to the same append-only store. The gates stage
+    # also runs s05 spillover detection on the kept packets (after
+    # clustering/dedupe, before admission) and writes
+    # spillover_events.jsonl for the scoring stage.
     try:
         from s07_gates.gates import run_gates_stage
 
-        run_gates_stage(base)
+        gates_result = run_gates_stage(base)
     except Exception as exc:
         return _fail("gates", exc)
     clusters = _store_rows("gated_stories", base)
@@ -370,13 +393,14 @@ def _run_pipeline() -> int:
                    if l.get("blocked_reason")
                    or l.get("status") == "quarantined"]
     print(f"gates: clusters={len(clusters)} admitted={len(admitted)} "
-          f"quarantined={len(quarantined)}")
+          f"quarantined={len(quarantined)} "
+          f"spillover_events={gates_result.get('spillover_events', 0)}")
 
     # 4. Scoring — gated leads -> Lead.score / Lead.signal_to_noise.
     try:
         from s08_scoring.scoring import run_scoring_stage
 
-        run_scoring_stage(base)
+        scoring_result = run_scoring_stage(base)
     except Exception as exc:
         return _fail("scoring", exc)
     leads = _latest_rows(_store_rows("leads", base), "lead_id")
@@ -384,7 +408,9 @@ def _run_pipeline() -> int:
               if l.get("score") or l.get("signal_to_noise")]
     avg = (sum(float(l.get("score") or 0) for l in scored) / len(scored)
            if scored else 0.0)
-    print(f"scoring: leads_scored={len(scored)} avg_score={avg:.2f}")
+    print(f"scoring: leads_scored={len(scored)} avg_score={avg:.2f} "
+          f"spillover_boosted="
+          f"{scoring_result.get('spillover_boosted_leads', 0)}")
 
     # 5. Triage queue — scored leads -> morning queue (task 81).
     try:
@@ -395,6 +421,18 @@ def _run_pipeline() -> int:
         return _fail("queue", exc)
     print(f"queue: length={len(queue.shortlist)} "
           f"considered={queue.total_considered}")
+
+    # 5b. View tracking — re-check tracked videos' view counts so
+    # learning (step 6) can learn from objective outcomes. The stage
+    # raises nothing and backs off failed videos for 24h; a network
+    # failure here must never fail the pipeline, so the import is
+    # guarded too and learning proceeds on the stored series.
+    try:
+        from s10_learning.view_tracking import run_view_tracking_stage
+
+        run_view_tracking_stage(base)
+    except Exception as exc:  # noqa: BLE001 - view data is best-effort
+        print(f"view-tracking: skipped ({exc})")
 
     # 6. Learning — decisions + leads -> gap findings / weight updates.
     # Decisions live in the decisions store; gap candidates in

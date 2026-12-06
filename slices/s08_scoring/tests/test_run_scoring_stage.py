@@ -11,7 +11,7 @@ from mittified_monitor.core.models import Cluster, Lead, to_dict
 from mittified_monitor.core.store import JsonlStore
 
 from s02_sweep.fallback import BookmarkQueue
-from s08_scoring.scoring import run_scoring_stage
+from s08_scoring.scoring import EarlySignals, run_scoring_stage
 from tests.helpers import clip, packet, reel, rumor_post
 
 
@@ -54,10 +54,11 @@ def test_scores_leads_via_cluster_linkage_and_upserts_row(tmp_path):
 
     assert result["leads_scored"] == 1
     assert result["leads_skipped_quarantined"] == 0
-    # receipts 2 / rumors 1 -> snr 2.0, score 2.0
-    assert result["avg_score"] == 2.0
+    # receipts 2 / rumors 1 -> snr 2.0, + 0.5 correlation (YouTube + X
+    # surfaces, FIX 3 wiring) -> score 2.5
+    assert result["avg_score"] == 2.5
     latest = _latest_leads(base)
-    assert latest["lead-1"]["score"] == 2.0
+    assert latest["lead-1"]["score"] == 2.5
     assert latest["lead-1"]["signal_to_noise"] == 2.0
     # FIX 6 upsert: the scored row REPLACES the original — still 1 row.
     assert len(JsonlStore("leads", base=base).read_all()) == 1
@@ -219,9 +220,11 @@ def test_rerun_is_stable(tmp_path):
     second = run_scoring_stage(base=base)
 
     assert first["leads_scored"] == second["leads_scored"] == 1
-    assert first["avg_score"] == second["avg_score"] == 1.0
+    # snr 1.0 + 0.5 correlation (YouTube clip + X rumor = 2 surfaces,
+    # FIX 3 wiring) = 1.5, stable across runs.
+    assert first["avg_score"] == second["avg_score"] == 1.5
     latest = _latest_leads(base)
-    assert latest["lead-1"]["score"] == 1.0
+    assert latest["lead-1"]["score"] == 1.5
     # Missing-evidence flags are deduped across runs, not duplicated.
     flags = latest["lead-1"]["missing_evidence"]
     assert len(flags) == len(set(flags))
@@ -245,10 +248,40 @@ def test_rescore_upserts_and_collapses_preexisting_duplicates(tmp_path):
     assert len(rows) == 1
     assert rows[0]["lead_id"] == "lead-1"
     assert rows[0]["title"] == "newer row"  # latest row wins, then rescored
-    assert rows[0]["score"] == 1.0  # rescored from packets, not 9.9
+    # snr 1.0 + 0.5 correlation (YouTube + X, FIX 3 wiring), not 9.9
+    assert rows[0]["score"] == 1.5  # rescored from packets, not 9.9
     # A second run does not grow the store again.
     run_scoring_stage(base=base)
     assert len(JsonlStore("leads", base=base).read_all()) == 1
+
+
+def test_deterministic_hash_lead_id_upserts_across_rescores(tmp_path):
+    """Deterministic ids (second-brain decision, 2026-12-06): a lead
+    whose id is lead-<sha256 of earliest primary URL> upserts exactly
+    like any other lead_id — the scoring stage needs no change for the
+    new id scheme, it just keys on lead_id. Two runs: one row, same
+    id, same score, no growth."""
+    from s07_gates.clustering import deterministic_cluster_id
+
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1"), rumor_post("r1")]
+    cluster_id = deterministic_cluster_id(packets)
+    lead_id = f"lead-{cluster_id}"
+    assert cluster_id.startswith("cluster-")
+    assert len(cluster_id) == len("cluster-") + 16
+    clusters = [Cluster(cluster_id=cluster_id, packet_ids=["c1", "r1"])]
+    leads = [Lead(lead_id=lead_id, title="Hash-id story")]
+    _seed(base, leads, packets, clusters)
+
+    first = run_scoring_stage(base=base)
+    second = run_scoring_stage(base=base)
+
+    assert first["leads_scored"] == second["leads_scored"] == 1
+    assert first["avg_score"] == second["avg_score"] == 1.5
+    rows = JsonlStore("leads", base=base).read_all()
+    assert len(rows) == 1
+    assert rows[0]["lead_id"] == lead_id
+    assert rows[0]["score"] == 1.5
 
 
 def test_reel_only_lead_scores_as_receipt(tmp_path):
@@ -289,6 +322,16 @@ def test_empty_data_dir_returns_zeros(tmp_path):
         "bookmark_batches": 0,
         "bookmark_batch_files": [],
         "bookmarks_skipped_no_url": 0,
+        # FIX 4c velocity reporting: no leads, no baseline, no bonus.
+        "velocity_baseline": {
+            "median_rate_per_hour": 0.0, "mad": 0.0, "leads_measured": 0,
+        },
+        "view_velocity_baseline": {
+            "median_rate_per_hour": 0.0, "mad": 0.0, "leads_measured": 0,
+        },
+        "leads_with_velocity_bonus": 0,
+        "velocity_undated_leads": 0,
+        "spillover_boosted_leads": 0,
     }
 
 
@@ -348,7 +391,8 @@ def test_production_shape_clusters_jsonl_with_lead_id(tmp_path):
     assert result["leads_scored"] == 1
     assert result["leads_with_no_packets"] == 0
     latest = _latest_leads(base)
-    assert latest["lead-cluster-001"]["score"] == 2.0
+    # snr 2.0 + 0.5 correlation (YouTube + X surfaces, FIX 3 wiring)
+    assert latest["lead-cluster-001"]["score"] == 2.5
     assert latest["lead-cluster-001"]["signal_to_noise"] == 2.0
 
 
@@ -373,8 +417,9 @@ def test_gated_stories_fallback_when_no_clusters_file(tmp_path):
     """No clusters.jsonl at all: the gated_stories.jsonl audit rows
     (cluster_id + packet_ids + lead_id) resolve the lead's packets.
     News-only shape mirrors a multi-outlet news cluster: 3 news posts
-    with URLs are 3 corroboration receipts, snr 3.0. (The stage scores
-    without early signals, so no phase bonus is added here.)"""
+    with URLs are 3 corroboration receipts, snr 3.0, plus the 0.5 phase
+    bonus (institutional phase, >= 2 packets — FIX 3 wiring) -> 3.5.
+    (Single surface, so no correlation bonus.)"""
     base = str(tmp_path)
     packets = [
         packet(f"n{i}", platform="news", kind="post",
@@ -393,7 +438,7 @@ def test_gated_stories_fallback_when_no_clusters_file(tmp_path):
     assert result["leads_with_no_packets"] == 0
     latest = _latest_leads(base)
     assert latest["lead-cluster-042"]["signal_to_noise"] == 3.0
-    assert latest["lead-cluster-042"]["score"] == 3.0
+    assert latest["lead-cluster-042"]["score"] == 3.5
 
 
 def test_clusters_jsonl_wins_over_gated_stories(tmp_path):
@@ -568,3 +613,171 @@ def test_bookmark_rerun_reexports_same_open_items_without_duplicating(tmp_path):
     assert first["bookmark_batch_files"] == second["bookmark_batch_files"]
     # The queue itself was not duplicated by the export.
     assert len(BookmarkQueue(base=base).open_items()) == 1
+
+
+# --- FIX 3: derive_early_signals wired into run_scoring_stage -----------
+
+def test_multi_surface_lead_gains_correlation_and_phase_bonuses(tmp_path):
+    """FIX 3: a YouTube clip + a news post is 2 surfaces at the
+    institutional phase — the stage must add +0.5 correlation and +0.5
+    phase on top of the base SNR. Before the fix both bonuses were 0.0
+    because derive_early_signals was never called by the stage."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        packet("n1", platform="news", kind="post",
+               url="https://example.invalid/n1",
+               metrics={"evidence": "screenshot"}),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "n1"])]
+    leads = [Lead(lead_id="lead-1", title="Multi-surface story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    # snr 2.0 (2 receipts / 0 rumors) + 0.5 correlation (2 surfaces)
+    # + 0.5 phase (institutional, >= 2 packets) = 3.0
+    assert result["avg_score"] == 3.0
+    assert _latest_leads(base)["lead-1"]["score"] == 3.0
+
+
+def test_early_by_lead_override_supplies_velocity(tmp_path):
+    """FIX 3: a measured EarlySignals supplied per lead (velocity 4x,
+    z 3) flows through the stage — the velocity bonus fires on top of
+    the derived correlation bonus."""
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1"), rumor_post("r1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "r1"])]
+    leads = [Lead(lead_id="lead-1", title="Accelerating story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(
+        base=base,
+        early_by_lead={"lead-1": EarlySignals(
+            velocity_ratio=4.0, velocity_z=3.0,
+            surface_count=2, phase="claim")},
+    )
+
+    # snr 1.0 + 0.5 correlation (2 surfaces) + 1.0 velocity
+    # (0.5 * log2(4), capped) = 2.5
+    assert result["avg_score"] == 2.5
+    assert _latest_leads(base)["lead-1"]["score"] == 2.5
+
+
+def test_isolated_single_surface_lead_scores_unchanged(tmp_path):
+    """FIX 3 guard: wiring must not inflate an isolated single-surface
+    story — one YouTube clip, one surface, claim phase: no bonus."""
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1"])]
+    leads = [Lead(lead_id="lead-1", title="Isolated clip")]
+    _seed(base, leads, packets, clusters)
+
+    run_scoring_stage(base=base)
+
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["score"] == 1.0
+    assert latest["lead-1"]["signal_to_noise"] == 1.0
+
+
+# --- Spillover boost (second-brain decision, 2026-12-06) --------------------
+
+def _seed_spillover_event(base, event_id="spill-test", packet_ids=("c1", "ig1", "n1")):
+    """One spillover event row, as the gates stage writes it."""
+    JsonlStore("spillover_events", base=base).append({
+        "event_id": event_id,
+        "entities": ["Creator Alpha"],
+        "origin_platform": "youtube",
+        "origin_at": "2026-12-01T10:00:00+00:00",
+        "surfaces": {
+            "youtube": "2026-12-01T10:00:00+00:00",
+            "instagram": "2026-12-01T11:00:00+00:00",
+            "news": "2026-12-01T12:00:00+00:00",
+        },
+        "first_seen_at": "2026-12-01T10:00:00+00:00",
+        "last_seen_at": "2026-12-01T12:00:00+00:00",
+        "packet_ids": list(packet_ids),
+    })
+
+
+def test_spillover_event_surfaces_boost_correlation(tmp_path):
+    """A lead whose own packets sit on one surface earns the
+    correlation bonus for the crossover's span: 2 YouTube clips score
+    snr 2.0 + 0.0 correlation alone, and snr 2.0 + 1.0 correlation
+    once a 3-surface spillover event covers one of its packets."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+        packet("ig1", platform="instagram", kind="post",
+               url="https://example.invalid/ig1"),
+        packet("n1", platform="news", kind="post",
+               url="https://example.invalid/n1"),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "c2"])]
+    leads = [Lead(lead_id="lead-1", title="Fictional story",
+                  entities=["creator_alpha"])]
+    _seed(base, leads, packets, clusters)
+    _seed_spillover_event(base)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["spillover_boosted_leads"] == 1
+    assert result["avg_score"] == 3.0
+    assert _latest_leads(base)["lead-1"]["score"] == 3.0
+
+
+def test_no_spillover_file_means_no_boost(tmp_path):
+    """Without spillover_events.jsonl the stage scores exactly as
+    before: the same lead scores 2.0 (snr only, no correlation)."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "c2"])]
+    leads = [Lead(lead_id="lead-1", title="Fictional story",
+                  entities=["creator_alpha"])]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["spillover_boosted_leads"] == 0
+    assert result["avg_score"] == 2.0
+
+
+def test_spillover_span_within_own_surfaces_earns_nothing(tmp_path):
+    """The boost is the event span BEYOND the lead's own surfaces: a
+    lead already spanning YouTube + Instagram gains nothing from a
+    2-surface event covering it."""
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        packet("ig1", platform="instagram", kind="clip",
+               url="https://example.invalid/ig1"),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "ig1"])]
+    leads = [Lead(lead_id="lead-1", title="Fictional story",
+                  entities=["creator_alpha"])]
+    _seed(base, leads, packets, clusters)
+    _seed_spillover_event(base, packet_ids=("c1", "ig1"))
+    # Narrow the seeded event to the lead's own two surfaces.
+    store = JsonlStore("spillover_events", base=base)
+    rows = store.read_all()
+    rows[0]["surfaces"] = {
+        "youtube": "2026-12-01T10:00:00+00:00",
+        "instagram": "2026-12-01T11:00:00+00:00",
+    }
+    import os as _os
+    _os.remove(store.path)
+    for row in rows:
+        store.append(row)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["spillover_boosted_leads"] == 0
+    # snr 2.0 (2 receipts, 0 rumors) + 0.5 correlation for the lead's
+    # own 2 surfaces — the 2-surface event adds nothing on top.
+    assert result["avg_score"] == 2.5

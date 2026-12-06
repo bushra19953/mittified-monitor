@@ -5,7 +5,9 @@ picker (task 77). Pure functions over core ``AssetPacket`` records only.
 
 Evidence kinds (derived from core fields, no network, no AI):
   - "primary"       — a verifiable primary receipt: a clip/reel with a
-                      source URL, or a packet explicitly marked
+                      source URL, a podcast episode with a source URL
+                      (audio receipt, matching the s07 task-70 audio
+                      receipt), or a packet explicitly marked
                       evidence=primary/screenshot.
   - "corroboration" — an independent third-party receipt: a news-platform
                       post with a source URL, or evidence=corroboration.
@@ -55,6 +57,22 @@ def classify_packet_evidence(packet: AssetPacket) -> str:
         return "ignored"
     if packet.kind in PRIMARY_VIDEO_KINDS and packet.source_url:
         return "primary"
+    # FIX 1 (B1, 2026-12-06, 0.0-score root cause): a podcast episode
+    # with a source URL is an audio receipt — the s07 task-70 audio
+    # receipt ("no primary video/screenshot/news/audio") admits these
+    # leads, so the scorer must count each one, per-packet, exactly
+    # like a news packet. Without this branch every podcast packet
+    # fell through to "ignored" and podcast-only leads scored 0.0.
+    # A podcast WITHOUT a URL grants no receipt (same rule as clips).
+    # Deliberately NOT added to PRIMARY_VIDEO_KINDS: audio is not
+    # video, so it must not satisfy _has_primary_video / the
+    # [MISSING_EVIDENCE] primary_video flag. The queue gate's reading
+    # is separate: Decision 2 (blocking_missing_evidence) waives the
+    # flags for a lead whose packets carry a podcast primary receipt
+    # — the stamped flags stay intact, only the gate reads them
+    # through has_primary_audio.
+    if packet.kind == "podcast" and packet.source_url:
+        return "primary"
     if packet.platform == "news" and packet.kind == "post" and packet.source_url:
         return "corroboration"
     if packet.kind in ("post", "comment_thread"):
@@ -93,6 +111,20 @@ def _has_news_report(packets: list[AssetPacket]) -> bool:
     return any(p.platform == "news" and p.source_url for p in packets)
 
 
+def has_primary_audio(packets: list[AssetPacket]) -> bool:
+    """True when the packet set carries a podcast primary receipt.
+
+    A podcast episode with a source URL is a primary receipt
+    (``classify_packet_evidence`` returns "primary" for it) — audio,
+    not video. The classifier is the authority here, so a podcast
+    without a URL, or one explicitly marked rumor, grants nothing.
+    """
+    return any(
+        p.kind == "podcast" and classify_packet_evidence(p) == "primary"
+        for p in packets
+    )
+
+
 def missing_receipt_types(packets: list[AssetPacket]) -> list[str]:
     """Receipt types (task 80) absent from this packet set."""
     missing = []
@@ -105,27 +137,53 @@ def missing_receipt_types(packets: list[AssetPacket]) -> list[str]:
     return missing
 
 
-def blocking_missing_evidence(missing_evidence: list[str] | None) -> list[str]:
-    """Missing-evidence flags that still block the queue (Decision 1).
+def blocking_missing_evidence(
+    missing_evidence: list[str] | None,
+    packets: list[AssetPacket] | None = None,
+) -> list[str]:
+    """Missing-evidence flags that still block the queue (Decisions 1+2).
 
-    DECISION 1 (Bushra, 2026-12-06 — queue evidence rule, option (a)):
-    a news report counts as evidence for news-only leads, so a lead
-    whose receipts include a news report satisfies the evidence gate
-    even when it carries ``[MISSING_EVIDENCE] primary_video``.
-
-    The stamped flags are the record of receipts: ``news_report`` is
+    DECISION 1 (Bushra, 2026-12-06 — queue evidence rule, option (a),
+    extended 2026-12-06): a news report counts as evidence for
+    news-backed leads, so a lead whose receipts include a news report
+    satisfies the evidence gate even when it carries
+    ``[MISSING_EVIDENCE] primary_video`` — and, since the extension,
+    even when it carries ``[MISSING_EVIDENCE] screenshot``. The
+    stamped flags are the record of receipts: ``news_report`` is
     present exactly when ``[MISSING_EVIDENCE] news_report`` is absent
-    from the flags, so that flag's absence is what waives the
-    primary-video flag. Nothing else is waived — a missing screenshot
-    (or a missing news report, or any other flag) still blocks. The
-    flags themselves are NOT rewritten here: task 80 stamping stays
-    intact, only the gate's reading of them changes.
+    from the flags, so that flag's absence is what waives the other
+    two. Nothing else is waived — without a news report, a missing
+    screenshot (or a missing primary video) still blocks.
+
+    DECISION 2 (Bushra, 2026-12-06 — second brain): a podcast
+    audio/video clip counts as PRIMARY evidence for queue admission,
+    same as a news report. A podcast primary receipt therefore
+    satisfies the evidence gate exactly the way a news report does:
+    when ``packets`` is supplied and carries a podcast primary receipt
+    (see :func:`has_primary_audio`), the primary_video, screenshot
+    AND news_report flags are all waived — a podcast-only lead carries
+    all three flags (audio is not video, not a screenshot, not news),
+    so waiving anything less could never admit one, and no mixed
+    podcast lead exists in the live store that a narrower waiver
+    would admit. Audio is still not video: podcast stays OUT of
+    PRIMARY_VIDEO_KINDS, ``missing_receipt_types`` still reports
+    primary_video missing for a podcast-only set, and the stamped
+    flags are NOT rewritten here — task 80 stamping stays intact,
+    only the gate's reading of them changes. Without ``packets`` the
+    gate cannot see the audio receipt and falls back to the
+    flags-only reading (Decision 1 only); callers that have packets
+    must pass them.
     """
     flags = list(missing_evidence or [])
     news_flag = f"{MISSING_EVIDENCE_PREFIX} news_report"
     video_flag = f"{MISSING_EVIDENCE_PREFIX} primary_video"
+    screenshot_flag = f"{MISSING_EVIDENCE_PREFIX} screenshot"
     if news_flag not in flags:
-        flags = [f for f in flags if f != video_flag]
+        flags = [f for f in flags
+                 if f not in (video_flag, screenshot_flag)]
+    if packets is not None and has_primary_audio(packets):
+        flags = [f for f in flags
+                 if f not in (video_flag, screenshot_flag, news_flag)]
     return flags
 
 

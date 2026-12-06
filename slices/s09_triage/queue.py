@@ -262,6 +262,45 @@ def detect_flash(
     )
 
 
+def _packets_by_lead(base: str | None, packets: list) -> dict:
+    """Map lead_id -> that lead's packets, for the Decision 2 gate.
+
+    Resolution order mirrors the scoring stage (s08): ``clusters.jsonl``
+    first (the gates stage's lead -> packet join), then
+    ``gated_stories.jsonl`` audit rows for any lead the cluster file
+    did not cover. A row's ``lead_id`` wins when present, else it is
+    derived from ``cluster_id`` the way the gates stage writes it
+    (``lead-<cluster_id>``, or itself when already ``lead-``-prefixed).
+    Packets are last-wins by packet_id (append-only store). A lead
+    with no mapping resolves to no packets, and the shortlist gate
+    falls back to its flags-only reading — never silently attached
+    to unrelated packets.
+    """
+    by_id = {}
+    for packet in packets:
+        if getattr(packet, "packet_id", None):
+            by_id[packet.packet_id] = packet
+    lead_packets: dict[str, list] = {}
+    for store_name in ("clusters", "gated_stories"):
+        for record in JsonlStore(store_name, base=base).read_all():
+            if not isinstance(record, dict):
+                continue
+            lead_id = str(record.get("lead_id") or "")
+            if not lead_id:
+                cluster_id = str(record.get("cluster_id") or "")
+                if not cluster_id:
+                    continue
+                lead_id = (cluster_id if cluster_id.startswith("lead-")
+                           else f"lead-{cluster_id}")
+            if lead_id in lead_packets:
+                continue
+            ids = [str(i) for i in (record.get("packet_ids") or []) if i]
+            if ids:
+                lead_packets[lead_id] = [by_id[i] for i in ids
+                                         if i in by_id]
+    return lead_packets
+
+
 def build_morning_queue(
     base: str | None = None,
     now: datetime | None = None,
@@ -312,9 +351,14 @@ def build_morning_queue(
     # no receipt can no longer appear in the queue and show only
     # [MISSING_EVIDENCE] on its card. The Flash tier (task 82) is a
     # spike alert, not a cut candidate, so it is not gated here.
+    # Decision 2 (2026-12-06): the gate needs each lead's packets to
+    # see a podcast primary receipt, so the lead -> packet join
+    # (clusters.jsonl / gated_stories.jsonl) is passed through.
     from s10_learning.shortlist import build_shortlist
 
-    shortlist, excluded = build_shortlist(eligible, cap=size)
+    shortlist, excluded = build_shortlist(
+        eligible, cap=size,
+        packets_by_lead=_packets_by_lead(base, packets))
     return MorningQueue(
         shortlist=shortlist,
         flash=flash,

@@ -74,9 +74,10 @@ def _blocked_lead_and_context():
 def test_blocked_record_refused_on_every_entry_point_with_named_reason():
     ld, ctx = _blocked_lead_and_context()
     packets = [
-        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"]),
-        pkt("p2", "CreatorBeta post", ["CreatorBeta"], handle="CreatorBeta"),
-        pkt("p3", "CreatorAlpha post", ["CreatorAlpha"]),
+        pkt("p1", "CreatorAlpha post", ["CreatorAlpha"], kind="clip"),
+        pkt("p2", "CreatorBeta post", ["CreatorBeta"], handle="CreatorBeta",
+            kind="clip"),
+        pkt("p3", "CreatorAlpha post", ["CreatorAlpha"], kind="clip"),
     ]
     cluster = Cluster(cluster_id="cluster-001", packet_ids=["p1", "p2", "p3"])
 

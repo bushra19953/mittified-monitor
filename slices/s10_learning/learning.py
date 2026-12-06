@@ -143,17 +143,22 @@ def _read_learning_state(base: str) -> dict:
     """Ledger of applied decisions; corrupt/missing reads as empty."""
     path = _learning_state_path(base)
     if not os.path.exists(path):
-        return {"applied_decision_ids": [], "runs": 0, "last_run_at": ""}
+        return {"applied_decision_ids": [], "applied_convergence_lead_ids": [],
+                "runs": 0, "last_run_at": ""}
     try:
         with open(path, encoding="utf-8") as f:
             payload = json.load(f)
     except (json.JSONDecodeError, OSError, ValueError):
-        return {"applied_decision_ids": [], "runs": 0, "last_run_at": ""}
+        return {"applied_decision_ids": [], "applied_convergence_lead_ids": [],
+                "runs": 0, "last_run_at": ""}
     if not isinstance(payload, dict):
-        return {"applied_decision_ids": [], "runs": 0, "last_run_at": ""}
+        return {"applied_decision_ids": [], "applied_convergence_lead_ids": [],
+                "runs": 0, "last_run_at": ""}
     applied = payload.get("applied_decision_ids")
+    conv = payload.get("applied_convergence_lead_ids")
     return {
         "applied_decision_ids": list(applied) if isinstance(applied, list) else [],
+        "applied_convergence_lead_ids": list(conv) if isinstance(conv, list) else [],
         "runs": payload.get("runs", 0) if isinstance(payload.get("runs", 0), int) else 0,
         "last_run_at": str(payload.get("last_run_at", "")),
     }
@@ -309,7 +314,9 @@ def _khabri_gap_videos(base: str) -> list:
     return videos
 
 
-def run_learning_stage(base: str | None = None) -> dict:
+def run_learning_stage(base: str | None = None,
+                       fetch_views: bool = False,
+                       fetch_fn=None) -> dict:
     """Run the stage-6 learning loop over the stores in ``base``.
 
     1. Fold every not-yet-applied triage decision (``decisions.jsonl``)
@@ -319,6 +326,19 @@ def run_learning_stage(base: str | None = None) -> dict:
        (``gap_mining.upload_gaps``) and record new candidates.
     3. Run the miss-audit inputs check over ``peer_items.jsonl``; with
        no peer data the audit honestly reports nothing to audit.
+    4. Race tracking (task 95): win/loss from recorded upload
+       timestamps; a win promotes the first surface.
+    5. HEADLESS objective learning (Blocker 1): with
+       ``fetch_views=True`` the view-tracking stage first re-checks
+       tracked videos' view counts (yt-dlp, bounded, paced) into
+       ``view_series.jsonl``; then ``apply_objective_learning`` folds
+       stored breakouts, race-breakout wins and cross-surface
+       convergence into the weights — with ZERO human clicks and no
+       triage decision required. ``fetch_views`` defaults to False so
+       a plain stage run never touches the network; the scheduler (or
+       a ``--view-tracking`` pass) enables it at the stage boundary.
+    6. Fold any already-recorded 7d video outcomes into the weights
+       and recalibrate the velocity threshold from them.
 
     Safe to re-run: applied decisions are ledgered in
     ``learning_state.json`` and gap candidates are deduped by video_id.
@@ -539,6 +559,21 @@ def run_learning_stage(base: str | None = None) -> dict:
         known_races.add(key)
         races_recorded += 1
 
+    # --- 4b. Headless objective learning (Blocker 1) ----------------------
+    # Zero human clicks: with fetch_views the view-tracking stage
+    # re-checks tracked videos (bounded, paced, OUTSIDE sweep.py) and
+    # stores the time series; the pure step then folds stored
+    # breakouts / race-breakout wins / cross-surface convergence into
+    # the weights. Decisions are NOT read here — they are one more
+    # optional signal in step 1, never a requirement for learning.
+    from .view_tracking import (apply_objective_learning,
+                                run_view_tracking_stage)
+
+    view_tracking = None
+    if fetch_views:
+        view_tracking = run_view_tracking_stage(base, fetch_fn=fetch_fn)
+    objective_learning = apply_objective_learning(base, weights)
+
     # --- 5. Recorded performance (tasks 94 + 98) ------------------------
     # Fold any already-recorded 7d video outcomes into the weights and
     # recalibrate the velocity threshold from them. No network here —
@@ -550,6 +585,18 @@ def run_learning_stage(base: str | None = None) -> dict:
     performance = apply_recorded_performance(base)
 
     # --- Ledger (idempotency) ----------------------------------------------
+    # weights_updated is about the WEIGHTS, not the clicks: objective
+    # outcomes move them with zero decisions on file.
+    weights_updated = bool(
+        weights_updated
+        or objective_learning["breakouts_applied"]
+        or objective_learning["race_breakouts_applied"]
+        or objective_learning["convergence_applied"]
+        or performance["applied"])
+    # Re-read: apply_objective_learning may have ledgered convergence
+    # ids into learning_state.json after this run's first read; writing
+    # the stale copy back would silently drop them.
+    state = _read_learning_state(base)
     state["applied_decision_ids"] = sorted(applied_ids)
     state["runs"] = int(state.get("runs", 0)) + 1
     state["last_run_at"] = run_at
@@ -576,6 +623,8 @@ def run_learning_stage(base: str | None = None) -> dict:
         "races_won": races_won,
         "races_lost": races_lost,
         "races_promoted": races_promoted,
+        "view_tracking": view_tracking,
+        "objective_learning": objective_learning,
         "performance": performance,
         "miss_audit": miss_audit,
     }

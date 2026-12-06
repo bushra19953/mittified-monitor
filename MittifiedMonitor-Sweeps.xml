@@ -1,14 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Mittified Monitor - jittered sweep schedule (Windows Task Scheduler 1.2).
+<!-- Mittified Monitor - hourly sweep schedule (Windows Task Scheduler 1.2).
      Import (admin Command Prompt, from the project folder):
          schtasks /create /tn "MittifiedMonitor\Sweeps" /xml "MittifiedMonitor-Sweeps.xml" /f
      The /tn MUST match the URI below or the import fails.
-     Jitter: Task Scheduler has no per-run jitter; RandomDelay (1h) on the
-     daily 07:00 trigger plus hourly repetition gives jittered 1-2h sweeps
-     (each run lands 1-2h after the previous one). Repetition runs 24h so
-     sweeps cover overnight too (the old 16h window stopped at 23:00 and
-     missed the overnight cycle). Hidden: true, so no console window
-     flashes on every run.
+     Cadence (BLOCKER 3, 2026-12-06): a ONE-TIME TimeTrigger, NOT a daily
+     trigger. It fires once at StartBoundary (2026-12-07 07:00), jittered
+     by RandomDelay PT1H, so the first run lands 07:00-08:00. Repetition
+     is Interval PT1H with NO Duration and NO StopAtDurationEnd: per
+     Microsoft Learn (Duration, repetitionType) "if no value is
+     specified for the duration, then the pattern is repeated
+     indefinitely", so sweeps repeat hourly around the clock forever -
+     no daily re-anchor, no 24h window for a run to fall out of.
+     Honest limit: Task Scheduler has NO per-run jitter. RandomDelay
+     jitters only the trigger start, so after the first run the gaps
+     are a fixed 1h, not a fresh 1-2h draw each run. The per-run 1-2h
+     jitter lives in-process: slices/s02_sweep/schedule.py
+     CycleScheduler draws 60-120 min per handle (task 18). Do NOT
+     re-describe this task as "each run lands 1-2h after the previous
+     one" - the old header said that and it was false.
+     After import, verify in taskschd.msc that the Sweeps task shows a
+     Next Run Time advancing hourly. If a target machine ever collapses
+     a duration-less repetition to a one-shot (seen in the wild on
+     BootTrigger tasks, not on TimeTrigger), re-add
+     <Duration>P365D</Duration> inside <Repetition> as the fallback -
+     that is a 1-year window, still not a 24h one.
+     Hidden: true, so no console window flashes on every run.
      Runs as the interactive user (LeastPrivilege) - the app must never run
      as admin and never touches Zubair's real logins (tasks 3, 11).
      RUN METHOD (2026-12-06, second-brain decision): the venv, not the
@@ -28,22 +44,17 @@
     <Date>2026-12-06T00:00:00</Date>
     <Author>MittifiedMonitor</Author>
     <URI>\MittifiedMonitor\Sweeps</URI>
-    <Description>Mittified Monitor: jittered 1-2h public-feed sweeps (YouTube, Instagram, News/TV, X, Facebook, TikTok, Reddit, Podcasts). $0, public data only, no login, no browser session.</Description>
+    <Description>Mittified Monitor: hourly public-feed sweeps (YouTube, Instagram, News/TV, X, Facebook, TikTok, Reddit, Podcasts). One-time trigger, hourly repetition indefinitely, first run jittered up to 1h. $0, public data only, no login, no browser session.</Description>
   </RegistrationInfo>
   <Triggers>
-    <CalendarTrigger>
+    <TimeTrigger>
       <StartBoundary>2026-12-07T07:00:00</StartBoundary>
       <Enabled>true</Enabled>
       <RandomDelay>PT1H</RandomDelay>
-      <ScheduleByDay>
-        <DaysInterval>1</DaysInterval>
-      </ScheduleByDay>
       <Repetition>
         <Interval>PT1H</Interval>
-        <Duration>PT24H</Duration>
-        <StopAtDurationEnd>true</StopAtDurationEnd>
       </Repetition>
-    </CalendarTrigger>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
