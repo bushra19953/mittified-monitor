@@ -16,8 +16,10 @@ DEFAULTS = """\
 # Edit any value, save, restart the sweep. `reset_config` restores this file.
 # Times are minutes unless a key says otherwise. Weights are plain numbers.
 # DEFAULTS are the REAL 8-surface feed list, verified live 2026-12-06
-# (copied from the live config — no guessed URLs/handles; the Soomro
-# Says YouTube channel ID is still unknown and is NOT in here).
+# (copied from the live config — no guessed URLs/handles). The Soomro
+# Says YouTube channel (UCLQgDsN2g0xm2ZM1vUIEg2Q, "Soomro Says") was
+# verified live 2026-12-06 via its own RSS feed and is the third
+# youtube mirror below.
 # A fresh install therefore sweeps real public feeds, not an empty
 # mirror list that falls back to the fixture smoke pass.
 
@@ -105,10 +107,11 @@ max_comments_per_video = 50
 # Empty means "no mirror configured — fall back to the bookmark queue".
 # youtube entries are channel RSS feeds:
 #   https://www.youtube.com/feeds/videos.xml?channel_id=<CHANNEL_ID>
-youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ
-# Third feed slot (Soomro Says): channel ID UNKNOWN — do NOT guess it.
-# Add its feed URL here only once the real channel ID is verified
-# from a public source (e.g. the channel's own page / public search).
+youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q
+# Third feed (Soomro Says): channel ID UCLQgDsN2g0xm2ZM1vUIEg2Q,
+# verified live 2026-12-06 — feed title "Soomro Says", latest video
+# 2026-11-30 ("INDIAN AND PAKISTANI STREAMERS SHOCKED ON HORAA
+# ESPORTS ELIMINATION").
 instagram = mittified, duckybhai, soomrosays
 news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
 x =
@@ -122,6 +125,18 @@ reddit = Pakistan, PAK, Karachi
 podcasts = https://anchor.fm/s/d124a00/podcast/rss, https://anchor.fm/s/36c5ffa4/podcast/rss, https://rss.buzzsprout.com/1598179.rss
 # Podcasts: The Pakistan Experience, Thought Behind Things (Muzamil Hasan),
 # Crime Stories of Pakistan (kept: Pakistani long-form crime, FIR-adjacent).
+
+[sessions]
+# IG/FB STORIES ONLY — a Playwright storage_state.json from a ONE-TIME
+# human login on a DEDICATED account (never Zubair's real YouTube /
+# AdSense / Meta / Google logins — SOP task 3). The file is isolated
+# under <data dir>/sessions/ and is never shared with other logins.
+# Empty = anonymous (the default): the story adapters keep their
+# current anonymous behaviour. The sweep NEVER writes this file,
+# NEVER logs in, and NEVER creates an account — a human creates it
+# once (see slices/s02_sweep/sessions.py) and the adapters only
+# READ it. A relative path is resolved against the data dir.
+storage_state =
 """
 
 REQUIRED = {

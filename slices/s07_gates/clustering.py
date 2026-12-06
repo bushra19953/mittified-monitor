@@ -42,6 +42,32 @@ one shared word proved a false merge (Dawn's Adil Raja sentencing story
 chaining onto the Rajab Butt assault cluster via outlet + "youtuber"
 on the same day).
 
+Entity-graph wiring (second-brain decision, 2026-12-06): the live gates
+stage passes min_shared_entities=2 (at 1, FWICE chains into a 628-packet
+blob) plus the graph's known creators, and the fallback then fires ONLY
+for a pair of brand-new unknown creators — neither packet carries any
+entity beyond its own creator-handle key, and neither creator is in the
+graph — so unknown creators still enter via the fallback (and are flagged
+probation candidates by the gates stage) while known creators and
+entity-bearing packets can only merge on shared entities. A handle key
+is identity, not a story signal: it is the one entity every packet from
+a new creator shares with itself, and alone it can never satisfy
+min_shared_entities=2. With known_creators=None the fallback behaves
+as before.
+
+Creator-identity wiring (2026-12-06): the gates stage resolves the run's
+packets into CreatorIdentity objects (s03_graph.identity.resolve_creators)
+ONCE and passes the resulting handle -> canonical-id map as
+``creator_identities``. Clustering then operates on canonical creator
+ids, not raw handle strings: the same-creator fallback rule and the
+known-creator check compare canonical ids, so one person split across
+platforms — or across two normalized handles the resolver merged on a
+concrete shared signal (same video cross-posted, shared entity, title
+overlap) — counts as ONE creator. Without the map, the raw normalized
+handle is the creator id (previous behaviour). The entity-subtraction
+that decides fallback eligibility still uses the raw normalized handle
+key: entities are normalize_entity-normalized, so that comparison must
+stay in the entity key space.
 Pure local computation on AssetPacket records (core.models). No network.
 """
 
@@ -123,19 +149,30 @@ def content_tokens(text: str) -> set[str]:
     }
 
 
-def _same_creator(a: AssetPacket, b: AssetPacket) -> bool:
+def _same_creator(
+    a: AssetPacket,
+    b: AssetPacket,
+    canonical_a: str | None = None,
+    canonical_b: str | None = None,
+) -> bool:
     """Same creator account on a creator platform (FIX 2 same-creator rule).
 
     Handles are compared normalized ("@CreatorAlpha" == "creatoralpha").
-    News/podcast feeds are excluded: an outlet handle names a publisher,
-    not a creator, and repeats across unrelated stories daily.
+    With canonical_a / canonical_b (resolved creator ids from the
+    identity wiring) the comparison runs on canonical ids instead, so
+    two spellings of one person — or two different normalized handles
+    the identity resolver merged on a concrete signal — count as one
+    creator. News/podcast feeds are excluded: an outlet handle names a
+    publisher, not a creator, and repeats across unrelated stories daily.
     """
     if (a.platform or "").lower() not in SAME_CREATOR_PLATFORMS:
         return False
     if (b.platform or "").lower() not in SAME_CREATOR_PLATFORMS:
         return False
-    ha = normalize_entity(a.creator_handle or "")
-    hb = normalize_entity(b.creator_handle or "")
+    ha = canonical_a if canonical_a is not None else normalize_entity(
+        a.creator_handle or "")
+    hb = canonical_b if canonical_b is not None else normalize_entity(
+        b.creator_handle or "")
     return bool(ha) and ha == hb
 
 
@@ -173,6 +210,8 @@ def cluster_packets(
     fallback_overlap_threshold: float = DEFAULT_FALLBACK_OVERLAP_THRESHOLD,
     fallback_max_published_gap_days: float = DEFAULT_FALLBACK_MAX_PUBLISHED_GAP_DAYS,
     fallback_min_shared_content_tokens: int = DEFAULT_FALLBACK_MIN_SHARED_CONTENT_TOKENS,
+    known_creators: set[str] | None = None,
+    creator_identities: dict[str, str] | None = None,
 ) -> list[Cluster]:
     """Union-find clustering by shared entity + time proximity (task 61),
     with the FIX 2 text fallback when the entity rule does not fire.
@@ -189,6 +228,31 @@ def cluster_packets(
           distinctive (len >= 3) non-hashtag content token + same
           published day.
     Packets with no entities and no fallback match still form singletons.
+
+    Entity-graph wiring (second-brain decision, 2026-12-06): the live
+    gates stage passes min_shared_entities=2 (at 1, FWICE chains into
+    a 628-packet blob) plus the graph's known creators, and the fallback
+    then fires ONLY for a pair of brand-new unknown creators — neither
+    packet carries any entity beyond its own creator-handle key (a
+    handle key is identity, not a story signal: it is the one entity
+    every packet from a new creator shares with itself, and it alone
+    can never satisfy min_shared_entities=2 — counting it as "has
+    entities" would lock every new creator out of the fallback
+    forever) AND neither creator is in the graph. A known creator's
+    packets never merge by fallback (the entity graph already knows
+    them; silent text chaining is how the blob formed), and a packet
+    WITH story entities never falls back either — below-threshold
+    entity overlap is a "no", not a cue to try text.
+    ``known_creators=None`` (no graph available, e.g. unit tests / a
+    fresh dir) keeps the previous behaviour: every creator counts as
+    unknown and the fallback applies as before.
+    ``creator_identities=None`` keeps the previous behaviour too: the
+    raw normalized handle is the creator id. With the map (built by
+    the gates stage from resolve_creators, keyed by normalized raw
+    handle), the same-creator rule and the known-creator check compare
+    canonical creator ids — one person split across platforms, or
+    across two normalized handles the resolver merged on a concrete
+    signal, counts as ONE creator.
     """
     n = len(packets)
     parent = list(range(n))
@@ -208,6 +272,34 @@ def cluster_packets(
     times = [_parse_ts(p.captured_at) for p in packets]
     content_sets = [content_tokens(p.text) for p in packets]
     eff_dates = [_effective_date(p) for p in packets]
+    # Fallback eligibility per packet: no entity beyond the packet's
+    # own creator-handle key (identity, not a story signal — see the
+    # docstring), AND creator unknown to the graph (an empty handle
+    # counts as unknown — it names no creator the graph could know).
+    # Computed once, not per pair. The known check runs on the
+    # canonical creator id (creator_ids) when the identity wiring
+    # supplied one; the entity subtraction stays on the raw normalized
+    # handle key (handle_keys), the entity key space.
+    handle_keys = [normalize_entity(p.creator_handle or "") for p in packets]
+    if creator_identities is None:
+        creator_ids = handle_keys
+    else:
+        creator_ids = [
+            creator_identities.get(handle_keys[i], handle_keys[i])
+            for i in range(n)
+        ]
+    if known_creators is None:
+        fallback_eligible = [
+            not (ent_sets[i] - {handle_keys[i]}) for i in range(n)
+        ]
+    else:
+        fallback_eligible = []
+        for i in range(n):
+            handle = creator_ids[i]
+            fallback_eligible.append(
+                not (ent_sets[i] - {handle_keys[i]})
+                and not (bool(handle) and handle in known_creators)
+            )
 
     for i in range(n):
         for j in range(i + 1, n):
@@ -219,7 +311,11 @@ def cluster_packets(
                     if gap_hours <= time_window_hours:
                         union(i, j)
                         continue
-            # FIX 2 fallback: entity sets empty or shared below threshold.
+            # FIX 2 fallback: only for a pair of brand-new unknown
+            # creators (both entity-less, neither in the graph). Any
+            # other pair that failed the entity rule stays split.
+            if not (fallback_eligible[i] and fallback_eligible[j]):
+                continue
             di, dj = eff_dates[i], eff_dates[j]
             if di is None or dj is None:
                 continue
@@ -237,7 +333,9 @@ def cluster_packets(
             if (
                 distinctive
                 and di.date() == dj.date()
-                and _same_creator(packets[i], packets[j])
+                and _same_creator(
+                    packets[i], packets[j], creator_ids[i], creator_ids[j]
+                )
             ):
                 union(i, j)
 

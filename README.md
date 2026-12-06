@@ -43,6 +43,8 @@ Data lives in `%LOCALAPPDATA%/MittifiedMonitor` (or `MITTIFIED_DATA`).
 
 ## Install on Windows
 
-See `INSTALL.md` — PyInstaller one-folder build
-(`pyinstaller mittified_monitor.spec`) + Task Scheduler XML
-(`MittifiedMonitor-Sweeps.xml`) for the jittered sweeps.
+See `INSTALL.md` — venv run method (create `.venv`, `pip install -r
+requirements.txt`, run `.venv\Scripts\python.exe -m mittified_monitor`)
++ Task Scheduler XML (`MittifiedMonitor-Sweeps.xml`) for the jittered
+sweeps. No .exe build: .exe packaging is skipped while stages 1A–1D are
+still evolving.

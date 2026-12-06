@@ -63,8 +63,17 @@ def test_scheduler_xml_parses_and_has_jittered_sweep():
     assert principal.find("t:LogonType", NS).text == "InteractiveToken"
     assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
     action = root.find("t:Actions/t:Exec", NS)
-    assert action.find("t:Command", NS).text.endswith("MittifiedMonitor.exe")
-    assert "--sweep" in action.find("t:Arguments", NS).text
+    # Venv run method (2026-12-06, second-brain decision): the venv
+    # python, not a frozen exe — .exe packaging is skipped while
+    # stages 1A-1D evolve. WorkingDirectory is src/ so `python -m`
+    # finds the package (README "cd src" convention).
+    command = action.find("t:Command", NS).text
+    assert command.endswith(r".venv\Scripts\python.exe"), command
+    assert "MittifiedMonitor.exe" not in command
+    assert action.find("t:Arguments", NS).text == (
+        "-m mittified_monitor --sweep")
+    assert action.find("t:WorkingDirectory", NS).text.endswith(
+        r"mittified-monitor\src")
     assert root.find("t:Settings/t:ExecutionTimeLimit", NS).text == "PT30M"
     # Hidden window: no console flash on every run.
     assert root.find("t:Settings/t:Hidden", NS).text == "true"
@@ -87,7 +96,14 @@ def test_miss_audit_xml_is_weekly_sunday_hidden():
     assert week.find("t:DaysOfWeek/t:Sunday", NS) is not None
     assert week.find("t:WeeksInterval", NS).text == "1"
     action = root.find("t:Actions/t:Exec", NS)
-    assert "--miss-audit" in action.find("t:Arguments", NS).text
+    # Venv run method, same as the sweeps task (see the test above).
+    command = action.find("t:Command", NS).text
+    assert command.endswith(r".venv\Scripts\python.exe"), command
+    assert "MittifiedMonitor.exe" not in command
+    assert action.find("t:Arguments", NS).text == (
+        "-m mittified_monitor --miss-audit")
+    assert action.find("t:WorkingDirectory", NS).text.endswith(
+        r"mittified-monitor\src")
     assert root.find("t:Settings/t:Hidden", NS).text == "true"
     principal = root.find("t:Principals/t:Principal", NS)
     assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
@@ -97,13 +113,19 @@ def test_install_md_covers_exact_steps():
     path = os.path.join(ROOT, "INSTALL.md")
     text = open(path, encoding="utf-8").read()
     for needle in (
-        "pyinstaller mittified_monitor.spec",
+        # Venv run method: clone, venv, pip install, venv python -m.
+        "py -m venv .venv",
+        "py -m pip install -r requirements.txt",
+        ".venv\\Scripts\\python.exe -m mittified_monitor --sweep",
+        ".venv\\Scripts\\python.exe -m mittified_monitor --miss-audit",
+        # .exe packaging is skipped while stages 1A-1D evolve.
+        ".exe packaging is",
+        "skipped while stages 1A",
         'schtasks /create /tn "MittifiedMonitor\\Sweeps"',
         "--sweep",
         "--miss-audit",
         "%LOCALAPPDATA%\\MittifiedMonitor",
         "schtasks /delete",
-        "SmartScreen",
         # Distribution is a GitHub clone, never a copied venv.
         "git clone https://github.com/bushra19953/mittified-monitor",
         "Never copy the",
@@ -114,6 +136,12 @@ def test_install_md_covers_exact_steps():
         "MittifiedMonitor-MissAudit.xml",
     ):
         assert needle in text, f"INSTALL.md missing: {needle}"
+    # The exe run method is gone: no build step, no frozen-exe path,
+    # no SmartScreen step (there is no unsigned local build any more).
+    assert "pyinstaller mittified_monitor.spec" not in text
+    assert "MittifiedMonitor.exe" not in text
+    assert "Program Files" not in text
+    assert "SmartScreen" not in text
     # The dead Playwright storage_state step is gone: the guide must
     # not tell the operator to place a session file anywhere.
     assert "place the session file at" not in text
@@ -158,7 +186,9 @@ def test_shipped_defaults_are_the_real_feed_list():
         "youtube", "instagram", "news", "x", "facebook", "tiktok",
         "reddit", "podcasts",
     ]
-    assert len(cfg_list(cfg, "mirrors", "youtube")) == 2
+    # 3 YouTube mirrors since the Soomro Says feed (UCLQgDsN2g0xm2ZM1vUIEg2Q,
+    # verified live 2026-12-06) joined Mittified + Khabri 2.0 in config.py.
+    assert len(cfg_list(cfg, "mirrors", "youtube")) == 3
     assert cfg_list(cfg, "mirrors", "instagram") == [
         "mittified", "duckybhai", "soomrosays"]
     assert cfg_list(cfg, "mirrors", "reddit") == ["Pakistan", "PAK", "Karachi"]

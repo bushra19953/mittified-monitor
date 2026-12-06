@@ -32,7 +32,25 @@ Entry points (all enforce `run_all_gates`):
     gate every cluster, write one Lead per cluster to leads.jsonl + one
     audit row per cluster to gated_stories.jsonl + one row per cluster
     to clusters.jsonl (the lead -> packet join for scoring); idempotent
-    on re-run, or a full rebuild with rebuild=True)
+    on re-run, or a full rebuild with rebuild=True. Entity-graph wiring
+    (second-brain decision, 2026-12-06): packets are read with their
+    entities attached — stored rows from packets_enriched.jsonl overlaid
+    on packets.jsonl, backfilled in-memory by s03 enrich_packets for
+    packets the incremental enriched store never covered — and clustered
+    with cluster_packets(min_shared_entities=2, known_creators=<graph
+    nodes>), so the text fallback fires only for brand-new unknown
+    creators; those fallback clusters are flagged probation_candidate
+    in the audit row and counted in the result.)
+
+Creator-identity wiring (2026-12-06): the stage resolves the run's
+packets into CreatorIdentity objects (s03_graph.identity.
+resolve_creators) ONCE, folds mention-derived graph nodes into those
+identities on normalized-handle equality only (_fold_mention_nodes),
+and passes the handle -> canonical-id map into cluster_packets and
+the probation check, so clustering and probation operate on canonical
+creator ids, not raw handle strings. Genuinely unknown creators keep
+the text fallback -> probation behaviour unchanged; their canonical id
+is just their normalized handle.
 
 The Gemini Web gap findings (task 65) are HUMAN-side input: the <= 5-item
 batch export (task 78, owned by the scoring slice) is read by a human in
@@ -61,8 +79,24 @@ from .clustering import (
     DedupeResult,
     apply_receipt_stamp,
     cluster_packets,
+    packet_entities,
 )
-from .normalize import normalize_tokens
+from .normalize import normalize_entity, normalize_tokens
+
+# Entity-graph wiring (second-brain decision, 2026-12-06): the gates
+# stage reads entities from the s03 graph stage's enriched store and
+# backfills them in-memory for packets the store never covered, then
+# clusters with min_shared_entities=2 and the graph's known creators.
+# Cross-slice import: slices/ is on sys.path in __main__.py and in the
+# s07 test conftest (same as the s06 import below).
+from s03_graph.entities import enrich_packets
+
+# Creator-identity wiring (2026-12-06): the gates stage resolves the
+# run's packets into one CreatorIdentity per real person (same import
+# pattern as the entities import above) and runs clustering + probation
+# on canonical creator ids, not raw handle strings. See
+# _handle_to_canonical / _fold_mention_nodes / run_gates_stage.
+from s03_graph.identity import normalize_handle, resolve_creators
 
 # Fix 3: link comments to their parent video/post BEFORE clustering, so a
 # comment inherits its parent's cluster instead of being gated standalone.
@@ -544,22 +578,323 @@ def _cluster_title(members: list[AssetPacket], cluster: Cluster) -> str:
     return text or cluster.cluster_id
 
 
+# ---------------------------------------------------------------------------
+# Entity-graph wiring (second-brain decision, 2026-12-06) — helpers for
+# run_gates_stage. The gates stage is where entities reach the queue:
+# it reads packets with entities attached and clusters on them.
+# ---------------------------------------------------------------------------
+
+def _load_enriched_entities(base: str | None) -> dict[str, list[str]]:
+    """Stored entities per packet_id from packets_enriched.jsonl.
+
+    The graph stage writes that store incrementally — one row per packet
+    it processes for the first time — so on the live store it covers
+    only the newest packets (40 of 1,661 rows at wiring time); the
+    backfill in _attach_entities covers the rest. Missing file -> {}.
+    """
+    out: dict[str, list[str]] = {}
+    for row in JsonlStore("packets_enriched", base).read_all():
+        pid = row.get("packet_id")
+        if not pid:
+            continue
+        ents = (row.get("metrics") or {}).get("entities") or []
+        if ents:
+            out[pid] = [str(e) for e in ents]
+    return out
+
+
+def _load_graph_snapshot(base: str | None) -> dict | None:
+    """Latest graph_state snapshot dict, or None when none exists."""
+    snapshots = [r for r in JsonlStore("graph_state", base).read_all()
+                 if r.get("type") == "snapshot"]
+    return snapshots[-1] if snapshots else None
+
+
+def _known_creators_from_snapshot(
+    snapshot: dict | None,
+    handle_to_canonical: dict[str, str] | None = None,
+) -> set[str] | None:
+    """Normalized creator handles known to the living graph, or None.
+
+    Read from a graph_state snapshot (node_ids + alias handles,
+    normalized the same way clustering compares handles). None when no
+    snapshot exists — the gates stage then cannot tell a known creator
+    from a brand-new one, and cluster_packets keeps its previous
+    fallback behaviour (every creator counts as unknown). With
+    handle_to_canonical (the run's resolved identities) the set holds
+    canonical creator ids instead: every raw spelling in the snapshot
+    maps through the resolved identities, so one creator known under
+    any alias counts as known under all of them. A spelling the run's
+    identities never saw stays as its normalized raw handle — the
+    pre-wiring behaviour for that handle.
+    """
+    if snapshot is None:
+        return None
+    known: set[str] = set()
+    for node in snapshot.get("nodes", []) or []:
+        for raw in [node.get("node_id", "")] + list(
+                (node.get("aliases") or {}).values()):
+            key = normalize_entity(str(raw or ""))
+            if key:
+                known.add(key)
+    if handle_to_canonical:
+        known = {handle_to_canonical.get(k, k) for k in known}
+    return known
+
+
+def _load_known_creators(
+    base: str | None,
+    handle_to_canonical: dict[str, str] | None = None,
+) -> set[str] | None:
+    """Normalized creator handles known to the living graph, or None.
+
+    Read from the latest graph_state snapshot (node_ids + alias
+    handles, normalized the same way clustering compares handles).
+    None when no snapshot exists — the gates stage then cannot tell a
+    known creator from a brand-new one, and cluster_packets keeps its
+    previous fallback behaviour (every creator counts as unknown).
+    """
+    return _known_creators_from_snapshot(
+        _load_graph_snapshot(base), handle_to_canonical
+    )
+
+
+def _handle_to_canonical(identities: dict | None) -> dict[str, str]:
+    """{normalized raw handle -> canonical_id} for every resolved alias.
+
+    Keys are normalize_entity spellings — the key space clustering and
+    the known-creators check already use (handle_keys in
+    cluster_packets, _known_creators_from_snapshot) — so a packet's
+    creator_handle looks up its canonical id with the normalizer
+    already in hand. Values are the s03 canonical ids
+    (normalize_handle-normalized by resolve_creators). Every alias
+    spelling maps, including mention-node spellings folded in by
+    _fold_mention_nodes, and the canonical id maps to itself, so a
+    packet carrying the canonical spelling resolves without an alias
+    row. A handle no identity claims is absent — callers fall back to
+    the raw normalized handle, which keeps genuinely unknown creators
+    on the text-fallback / probation path unchanged.
+    """
+    mapping: dict[str, str] = {}
+    for canonical_id, identity in (identities or {}).items():
+        mapping.setdefault(normalize_entity(canonical_id), canonical_id)
+        for handles in (identity.aliases or {}).values():
+            for raw in handles:
+                key = normalize_entity(str(raw))
+                if key:
+                    mapping.setdefault(key, canonical_id)
+    return mapping
+
+
+def _fold_mention_nodes(identities: dict | None, snapshot_nodes: list) -> int:
+    """Fold mention-derived graph nodes into resolved identities.
+
+    Decision (2026-12-06): a graph node whose normalized handle equals
+    an identity's canonical id is the same person seen as a mention,
+    not as a packet creator — e.g. mention node "Ducky Bhai"
+    normalizes (s03 normalize_handle) to "duckybhai", the canonical id
+    of the @duckybhai / duckybhai identity — so it folds into that
+    identity as an alias, with evidence {"signal":
+    "same_normalized_handle", "detail": "mention node ..."} recorded on
+    the identity. Same for "Rajab Butt" and "Aroob Jatoi" nodes.
+    Normalized-handle equality ONLY: a node sharing an entity with an
+    identity never merges (entity-sharing alone is not identity), and a
+    node whose spelling already appears in the identity's aliases is a
+    creator spelling, not a mention — it is left alone, never
+    double-counted. The s03 identity module itself stays packets-only;
+    this folding happens here, where graph nodes meet resolved
+    identities. A folded mention spelling is filed under the "mention"
+    aliases key (it names no platform) so the handle -> canonical map
+    picks it up for later packets. Returns the number of spellings
+    folded. Mutates identities in place.
+    """
+    folded = 0
+    for node in snapshot_nodes or []:
+        spellings = [node.get("node_id", "")]
+        spellings += list((node.get("aliases") or {}).values())
+        for raw in spellings:
+            key = normalize_handle(str(raw or ""))
+            if not key:
+                continue
+            identity = (identities or {}).get(key)
+            if identity is None:
+                continue
+            seen = {
+                h for handles in identity.aliases.values() for h in handles
+            }
+            if str(raw) in seen:
+                continue
+            identity.aliases.setdefault("mention", set()).add(str(raw))
+            identity.evidence.append({
+                "signal": "same_normalized_handle",
+                "detail": (
+                    f"mention node {str(raw)!r} folds into canonical "
+                    f"{identity.canonical_id!r}"
+                ),
+            })
+            folded += 1
+    return folded
+
+
+def _attach_entities(
+    packets: list[AssetPacket], base: str | None
+) -> tuple[list[AssetPacket], int]:
+    """Return packets with metrics["entities"] attached, plus the count
+    of stored enriched rows read.
+
+    Two sources, unioned per packet: (1) the stored rows from
+    packets_enriched.jsonl (entities computed by an earlier graph run
+    under its own corpus — kept, never dropped); (2) an in-memory
+    enrich_packets pass over the FULL current corpus, which backfills
+    every packet the incremental enriched store never covered (the
+    live store's 1,601 pre-enrichment packets) under one consistent
+    salience filter. A packet's OWN metrics["entities"] — entities
+    already attached to the row in packets.jsonl — are unioned back
+    in as well: enrich_packets' document-frequency ceiling can drop
+    an entity shared by every packet of a tiny corpus (3 packets
+    sharing 2 entities, ceiling 2), and an explicitly attached entity
+    must never be silently stripped by a corpus-wide salience rule
+    meant for mined phrases. Nothing is written back to
+    packets_enriched.jsonl here — the graph stage stays the store's
+    sole writer, so a gates run can never duplicate or desync its
+    rows. Pure in-memory work; the input packets are never mutated
+    (enrich_packets returns new objects, and the overlay copies
+    metrics).
+    """
+    stored = _load_enriched_entities(base)
+    enriched = {p.packet_id: p for p in enrich_packets(packets)}
+    attached: list[AssetPacket] = []
+    for packet in packets:
+        computed = enriched.get(packet.packet_id)
+        if computed is None:
+            attached.append(packet)
+            continue
+        entities = set((computed.metrics or {}).get("entities") or [])
+        entities.update(stored.get(packet.packet_id, []))
+        # The packet's own explicitly attached entities survive the
+        # salience filter (see docstring).
+        entities.update(
+            normalize_entity(str(e))
+            for e in (packet.metrics or {}).get("entities") or []
+        )
+        if entities == set((computed.metrics or {}).get("entities") or []):
+            attached.append(computed)
+            continue
+        metrics = dict(computed.metrics or {})
+        metrics["entities"] = sorted(entities)
+        attached.append(AssetPacket(
+            packet_id=computed.packet_id,
+            source_url=computed.source_url,
+            captured_at=computed.captured_at,
+            creator_handle=computed.creator_handle,
+            platform=computed.platform,
+            kind=computed.kind,
+            text=computed.text,
+            metrics=metrics,
+            raw_path=computed.raw_path,
+            blocked_reason=computed.blocked_reason,
+        ))
+    return attached, len(stored)
+
+
+def _probation_candidates(
+    clusters: list[Cluster],
+    by_id: dict[str, AssetPacket],
+    known_creators: set[str] | None,
+    creator_identities: dict[str, str] | None = None,
+) -> dict[str, list[str]]:
+    """Fallback-merged clusters of brand-new unknown creators.
+
+    A cluster qualifies when it has >= 2 packets, EVERY member carries
+    no entity beyond its own creator-handle key (identity, not a story
+    signal — see cluster_packets), and EVERY member's creator is
+    unknown to the graph. Such a cluster can only exist because the
+    text fallback merged it (the entity rule cannot fire on a lone
+    handle key at min_shared_entities=2, and no story entity is
+    present), so it is the unknown creator entering the pipeline —
+    the auto-probation hook: the gates stage flags it (audit row +
+    result) for the s03/s04 probation watchlists to pick up. Returns
+    {cluster_id: [handles]}. No view/subscriber counts exist on RSS
+    packets, so no ProbationWatchlist.place() call is possible here —
+    place() needs a view-to-subscriber spike and a Desi region,
+    neither of which the packets carry; flagging is the gates stage's
+    half of the contract. With known_creators=None (no graph snapshot)
+    nothing qualifies: unknown-ness cannot be established, so nothing
+    is flagged rather than flagging every fallback cluster.
+
+    With creator_identities (handle -> canonical id from the run's
+    resolved identities) a cluster's creators are canonical ids, not
+    raw handles: "Ducky Bhai" on YouTube and "@duckybhai" on TikTok
+    count as ONE creator for the unknown check and the returned list,
+    so a split creator is one probation decision, not three. Without
+    the map the previous raw-handle behaviour stands.
+    """
+    if known_creators is None:
+        return {}
+    candidates: dict[str, list[str]] = {}
+    for cluster in clusters:
+        members = [by_id[pid] for pid in cluster.packet_ids if pid in by_id]
+        if len(members) < 2:
+            continue
+        if any(
+            packet_entities(p) - {normalize_entity(p.creator_handle or "")}
+            for p in members
+        ):
+            continue
+        handles = {(p.creator_handle or "") for p in members}
+        if creator_identities is None:
+            if any(
+                normalize_entity(h) in known_creators for h in handles if h
+            ):
+                continue
+            candidates[cluster.cluster_id] = sorted(handles)
+            continue
+        creators = {
+            creator_identities.get(normalize_entity(h), normalize_entity(h))
+            for h in handles
+            if h
+        }
+        creators.discard("")
+        if creators and not (creators & known_creators):
+            candidates[cluster.cluster_id] = sorted(creators)
+    return candidates
+
+
 def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     """Stage 3: cluster packets, gate every cluster, write Leads + audit.
 
     Reads AssetPackets from packets.jsonl in ``base`` (defaults to the
-    configured data dir), clusters them with cluster_packets, collapses
+    configured data dir), attaches entities (stored packets_enriched
+    rows overlaid, backfilled in-memory by s03 enrich_packets — see
+    _attach_entities), resolves creator identities once
+    (s03 resolve_creators; mention-derived graph nodes folded in on
+    normalized-handle equality only — see _fold_mention_nodes), clusters
+    them with
+    cluster_packets(min_shared_entities=2, known_creators=<graph
+    nodes>, creator_identities=<handle -> canonical id>) — at
+    min_shared_entities=1 FWICE chains into a 628-packet blob, and the
+    text fallback fires only for brand-new unknown creators — collapses
     task-63 duplicates store-wide BEFORE leads are written (FIX 6: the
     earliest packet of each duplicate set is the origin; later overlaps
     are recorded in the audit row's ``duplicate_of``, never silently
     dropped; comments are excluded from dedupe — distinct engagement,
     never re-uploads; a duplicate's cluster folds into its origin's
     cluster, so one lead is written per merged cluster), and runs the
-    gates on EVERY
-    cluster via admit_cluster — there is no path that admits a cluster
-    without the gates, and every refusal names its blocked_reason.
-    Gates run on the kept origin packets only, so three copies of one
-    clip still count as one clip for the single-clip gate. Writes:
+    gates on EVERY cluster via admit_cluster — there is no path that
+    admits a cluster without the gates, and every refusal names its
+    blocked_reason. Gates run on the kept origin packets only, so three
+    copies of one clip still count as one clip for the single-clip gate.
+    Clusters of brand-new unknown creators (multi-packet, no member
+    carrying any entity beyond its own creator-handle key, all
+    creators outside the graph — mergeable only via the text fallback)
+    are flagged ``probation_candidate`` in the audit row and counted
+    in the result, for the s03/s04 probation watchlists to pick up;
+    their creators are listed by canonical id, so one split creator is
+    one probation decision. The result also reports
+    ``creator_identities`` (resolved identities in this run),
+    ``mention_nodes_folded`` (graph nodes folded into identities) and
+    ``known_creators`` (canonical creators known to the graph).
+    Writes:
 
       - leads.jsonl: one Lead per cluster. Admitted leads get
         status "new"; refused leads get status "quarantined" with
@@ -595,12 +930,40 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         from_dict(AssetPacket, row)
         for row in JsonlStore("packets", base).read_all()
     ]
+    # Entity-graph wiring: attach entities (stored enriched rows +
+    # in-memory backfill) and the graph's known creators, then cluster
+    # on shared entities at min_shared_entities=2.
+    packets, packets_enriched_rows = _attach_entities(packets, base)
+    # Creator-identity wiring: resolve the run's creators ONCE — one
+    # CreatorIdentity per real person, cross-platform aliases merged
+    # on a concrete shared signal (s03_graph.identity.resolve_creators)
+    # — then fold mention-derived graph nodes into those identities
+    # (same normalized handle only; see _fold_mention_nodes), and run
+    # clustering + probation on canonical creator ids, not raw handle
+    # strings. Genuinely unknown creators keep the previous behaviour:
+    # their canonical id is just their normalized handle, so the text
+    # fallback and the probation flag still apply to them.
+    identities = resolve_creators(packets)
+    snapshot = _load_graph_snapshot(base)
+    mention_nodes_folded = _fold_mention_nodes(
+        identities, (snapshot or {}).get("nodes", []) or []
+    )
+    handle_to_canonical = _handle_to_canonical(identities)
+    known_creators = _known_creators_from_snapshot(
+        snapshot, handle_to_canonical
+    )
     # Fix 3: link comments to their parent packets first (records
     # metrics["parent_packet_id"]), then fold each linked comment's
     # cluster into its parent's cluster — clustering.py is untouched.
     packets = attach_comments_to_parents(packets)
     clusters = merge_linked_comments_into_parent_clusters(
-        cluster_packets(packets), packets
+        cluster_packets(
+            packets,
+            min_shared_entities=2,
+            known_creators=known_creators,
+            creator_identities=handle_to_canonical,
+        ),
+        packets,
     )
     # Fix 6: task-63 dedupe across the store, BEFORE leads are written.
     # Comments are excluded from the dedupe input: two comments with the
@@ -614,6 +977,16 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         clusters, store_dedupe.duplicate_of, packets
     )
     by_id = {p.packet_id: p for p in packets}
+    # Brand-new unknown creators, merged only via the text fallback:
+    # flagged for the probation watchlists (see _probation_candidates).
+    # Creators are canonical ids here, so a split creator is one
+    # probation decision, not one per spelling.
+    probation = _probation_candidates(
+        clusters, by_id, known_creators, handle_to_canonical
+    )
+    packets_with_entities = sum(
+        1 for p in packets if packet_entities(p)
+    )
 
     lead_store = JsonlStore("leads", base)
     audit_store = JsonlStore("gated_stories", base)
@@ -699,6 +1072,8 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
                     "passed": verdict.passed,
                     "blocked_reason": verdict.blocked_reason,
                     "lead_id": lead_id,
+                    "probation_candidate": cluster.cluster_id in probation,
+                    "probation_creators": probation.get(cluster.cluster_id, []),
                 }
             )
             existing_audit_ids.add(cluster.cluster_id)
@@ -729,4 +1104,13 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         "duplicates_collapsed": len(store_dedupe.duplicate_of),
         "clusters_merged": clusters_before_dedupe - len(clusters),
         "rebuilt": rebuild,
+        "packets_with_entities": packets_with_entities,
+        "packets_enriched_rows": packets_enriched_rows,
+        "probation_candidates": len(probation),
+        "probation_candidate_clusters": sorted(probation),
+        "creator_identities": len(identities),
+        "mention_nodes_folded": mention_nodes_folded,
+        "known_creators": (
+            len(known_creators) if known_creators is not None else 0
+        ),
     }

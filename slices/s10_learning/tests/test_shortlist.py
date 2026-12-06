@@ -33,6 +33,32 @@ def test_missing_evidence_and_low_snr_excluded():
     assert "signal-to-noise" in not_ready_reason(_lead("A", snr=0.5))
 
 
+def test_decision1_news_report_waives_missing_primary_video():
+    """DECISION 1 (Bushra, 2026-12-06): a lead carrying a news report
+    (no news_report flag) is ready despite a missing primary video."""
+    lead = _lead("A", missing=["[MISSING_EVIDENCE] primary_video"])
+    assert not_ready_reason(lead) == ""
+    assert is_ready_to_cut(lead)
+
+
+def test_decision1_missing_screenshot_still_blocks_with_news():
+    """DECISION 1 waives primary_video ONLY: a news-backed lead that is
+    also missing its screenshot stays out of the queue."""
+    lead = _lead("A", missing=["[MISSING_EVIDENCE] primary_video",
+                               "[MISSING_EVIDENCE] screenshot"])
+    assert not_ready_reason(lead) == (
+        "missing evidence: [MISSING_EVIDENCE] screenshot")
+    assert not is_ready_to_cut(lead)
+
+
+def test_decision1_no_news_report_keeps_primary_video_blocking():
+    """Without a news report, a missing primary video still blocks."""
+    lead = _lead("A", missing=["[MISSING_EVIDENCE] primary_video",
+                               "[MISSING_EVIDENCE] news_report"])
+    assert "primary_video" in not_ready_reason(lead)
+    assert not is_ready_to_cut(lead)
+
+
 def test_rank_multi_surface_first_then_score():
     low = _lead("low", score=50.0, platforms=["youtube"])
     high = _lead("high", score=5.0, platforms=["youtube", "x", "news"])

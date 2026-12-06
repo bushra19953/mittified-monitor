@@ -12,7 +12,7 @@ from mittified_monitor.core.store import JsonlStore
 
 from s02_sweep.fallback import BookmarkQueue
 from s08_scoring.scoring import run_scoring_stage
-from tests.helpers import clip, packet, rumor_post
+from tests.helpers import clip, packet, reel, rumor_post
 
 
 def _seed(base, leads, packets, clusters=()):
@@ -39,7 +39,7 @@ def _read_batch_files(result):
     return out
 
 
-def test_scores_leads_via_cluster_linkage_and_appends_rows(tmp_path):
+def test_scores_leads_via_cluster_linkage_and_upserts_row(tmp_path):
     base = str(tmp_path)
     packets = [
         clip("c1", url="https://example.invalid/c1"),
@@ -59,8 +59,8 @@ def test_scores_leads_via_cluster_linkage_and_appends_rows(tmp_path):
     latest = _latest_leads(base)
     assert latest["lead-1"]["score"] == 2.0
     assert latest["lead-1"]["signal_to_noise"] == 2.0
-    # append-only: the original row plus the scored row both exist
-    assert len(JsonlStore("leads", base=base).read_all()) == 2
+    # FIX 6 upsert: the scored row REPLACES the original — still 1 row.
+    assert len(JsonlStore("leads", base=base).read_all()) == 1
 
 
 def test_skips_quarantined_and_blocked_leads(tmp_path):
@@ -85,10 +85,11 @@ def test_skips_quarantined_and_blocked_leads(tmp_path):
     assert result["leads_scored"] == 1
     assert result["leads_skipped_quarantined"] == 2
     latest = _latest_leads(base)
-    # skipped leads were NOT re-appended: still only their original rows
+    # skipped leads were NOT rescored: still only their original rows,
+    # and the scored lead was upserted in place — 3 rows total, not 4.
     assert latest["lead-q"]["score"] == 0.0
     assert latest["lead-b"]["score"] == 0.0
-    assert len(JsonlStore("leads", base=base).read_all()) == 4  # 3 + 1 scored
+    assert len(JsonlStore("leads", base=base).read_all()) == 3
 
 
 def test_latest_row_per_lead_wins(tmp_path):
@@ -224,6 +225,53 @@ def test_rerun_is_stable(tmp_path):
     # Missing-evidence flags are deduped across runs, not duplicated.
     flags = latest["lead-1"]["missing_evidence"]
     assert len(flags) == len(set(flags))
+
+
+def test_rescore_upserts_and_collapses_preexisting_duplicates(tmp_path):
+    """FIX 6: a store that already holds 2 rows for one lead collapses to 1."""
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1"), rumor_post("r1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "r1"])]
+    leads = [
+        Lead(lead_id="lead-1", title="stale row", score=0.0),
+        Lead(lead_id="lead-1", title="newer row", score=9.9),
+    ]
+    _seed(base, leads, packets, clusters)
+    assert len(JsonlStore("leads", base=base).read_all()) == 2
+
+    run_scoring_stage(base=base)
+
+    rows = JsonlStore("leads", base=base).read_all()
+    assert len(rows) == 1
+    assert rows[0]["lead_id"] == "lead-1"
+    assert rows[0]["title"] == "newer row"  # latest row wins, then rescored
+    assert rows[0]["score"] == 1.0  # rescored from packets, not 9.9
+    # A second run does not grow the store again.
+    run_scoring_stage(base=base)
+    assert len(JsonlStore("leads", base=base).read_all()) == 1
+
+
+def test_reel_only_lead_scores_as_receipt(tmp_path):
+    """FIX 1: a lead whose packets are all reels scores receipts, not 0.0."""
+    base = str(tmp_path)
+    packets = [
+        reel("r1", url="https://example.invalid/reel1"),
+        reel("r2", url="https://example.invalid/reel2"),
+        reel("r3", url="https://example.invalid/reel3"),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["r1", "r2", "r3"])]
+    leads = [Lead(lead_id="lead-1", title="Reel-only story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    # receipts 3 / rumors 0 -> snr 3.0, score 3.0 (was 0.0 pre-fix)
+    assert result["avg_score"] == 3.0
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["score"] == 3.0
+    assert latest["lead-1"]["signal_to_noise"] == 3.0
+    assert "[MISSING_EVIDENCE] primary_video" not in latest["lead-1"]["missing_evidence"]
 
 
 def test_empty_data_dir_returns_zeros(tmp_path):

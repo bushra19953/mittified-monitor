@@ -32,45 +32,58 @@ This is the distribution step: clone the repo. **Never copy the
 (221M, full of absolute paths) and will not work on Windows. The venv is
 rebuilt from scratch in step 3 on this machine.
 
-## 3. Install dependencies (from the project root)
+## 3. Create the venv and install dependencies (from the project root)
 
 All commands below run **from the project root** (the folder holding
-`mittified_monitor.spec` and `requirements.txt`) — the build resolves
-paths from the current directory, so running it from anywhere else
-silently builds the wrong thing.
+`requirements.txt`).
 
 ```
 py -m venv .venv
 .venv\Scripts\activate
 py -m pip install -r requirements.txt
-py -m pip install pyinstaller
 ```
 
-## 4. Build the app (from the project root)
+**There is no build step and no exe.** The app runs from the source
+tree through the project venv (see step 4). Windows .exe packaging is
+skipped while stages 1A–1D are still evolving — do not build or run a
+frozen exe; the PyInstaller spec (`mittified_monitor.spec`) and
+`launcher.py` stay in the repo unused until packaging is revisited.
+Re-running the three commands above on a fresh clone rebuilds the venv
+from scratch.
+
+## 4. Run method: the project venv's python
+
+The app is a Python package that lives in `src/`, so `python -m
+mittified_monitor` only finds it when `src` is on `sys.path`. There
+are two equivalent ways to run it — pick one and use it consistently:
+
+**A. From the project root, with PYTHONPATH** (the
+`HUMAN_WORKFLOW.md` convention):
 
 ```
-pyinstaller mittified_monitor.spec
+set PYTHONPATH=src;slices
+.venv\Scripts\python.exe -m mittified_monitor --sweep
 ```
 
-Output: `dist\MittifiedMonitor\MittifiedMonitor.exe` plus its collected
-files (one-folder build — keep the whole folder together). The spec
-bundles every `slices/` package (including fixtures, excluding tests)
-into the app, so the frozen exe finds the triage logic without the
-project tree being present.
-
-## 5. Install the exe
-
-Copy the `dist\MittifiedMonitor` folder to:
+**B. From `src/`** (the README convention — `python -m` puts the
+current directory on `sys.path`, so no PYTHONPATH is needed):
 
 ```
-C:\Program Files\MittifiedMonitor
+cd src
+..\.venv\Scripts\python.exe -m mittified_monitor --sweep
 ```
 
-(This needs an admin Command Prompt / Explorer prompt. If you would rather
-not use Program Files, keep it anywhere and edit the `<Command>` path in
-`MittifiedMonitor-Sweeps.xml` to match before step 7.)
+Flags (`src/mittified_monitor/__main__.py`):
 
-## 6. Data folder (no browser session needed)
+- `--sweep` — one bounded headless sweep pass, then exit. This is
+  what the scheduled sweeps task runs (step 6).
+- `--miss-audit` — the weekly miss-audit (task 97), then exit. This is
+  what the scheduled miss-audit task runs (step 6).
+- `--pipeline` — the whole end-to-end chain in order (sweep → graph →
+  gates → scoring → morning queue → learning), then exit.
+- No arguments — opens the tkinter triage UI.
+
+## 5. Data folder (no browser session needed)
 
 - Data lives in `%LOCALAPPDATA%\MittifiedMonitor` by default
   (e.g. `C:\Users\<you>\AppData\Local\MittifiedMonitor`). Override with the
@@ -91,7 +104,7 @@ not use Program Files, keep it anywhere and edit the `<Command>` path in
   verified live 2026-12-06), so a first sweep collects real packets
   immediately. Edit `config.ini` in the data folder to change feeds.
 
-## 7. Schedule the sweeps (Task Scheduler)
+## 6. Schedule the sweeps (Task Scheduler)
 
 In an **admin** Command Prompt, from the project folder:
 
@@ -116,9 +129,18 @@ What the schedule does: daily from 07:00, hourly repetition **around the
 clock (24h duration — overnight coverage)**, with a 1-hour random delay —
 the Windows-native equivalent of the jittered 1–2h sweep cycle. The task
 is **hidden** (no console window flash on every run). Each run executes
-`MittifiedMonitor.exe --sweep` (one bounded headless pass, then exits).
-It runs as your interactive user with least privilege, and only when the
-network is available. Execution is capped at 30 minutes per run.
+the venv python (see step 4, method B — working directory `src/`):
+
+```
+%USERPROFILE%\mittified-monitor\.venv\Scripts\python.exe -m mittified_monitor --sweep
+```
+
+(one bounded headless pass, then exits). It runs as your interactive
+user with least privilege, and only when the network is available.
+Execution is capped at 30 minutes per run. If you cloned the repo
+somewhere other than `%USERPROFILE%\mittified-monitor`, edit the
+`<Command>` and `<WorkingDirectory>` paths in
+`MittifiedMonitor-Sweeps.xml` to match before importing.
 
 ### Weekly miss-audit (separate task, task 97)
 
@@ -129,30 +151,38 @@ its own XML the same way:
 schtasks /create /tn "MittifiedMonitor\MissAudit" /xml "MittifiedMonitor-MissAudit.xml" /f
 ```
 
-It runs `MittifiedMonitor.exe --miss-audit` once a week against the
-peer items the learning stage builds from the store
-(`peer_items.jsonl`); with no peer data yet it honestly reports
+It runs the same venv python once a week:
+
+```
+%USERPROFILE%\mittified-monitor\.venv\Scripts\python.exe -m mittified_monitor --miss-audit
+```
+
+against the peer items the learning stage builds from the
+store (`peer_items.jsonl`); with no peer data yet it honestly reports
 nothing to audit. (The older documented `schtasks /create ... /sc weekly`
 command does the same thing — the XML is the preferred route because it
 is versioned with the project.)
 
-## 8. Integration note (one line the parent entry point needs)
+## 7. Entry-point flags (already live)
 
-`src/mittified_monitor/__main__.py` is parent-owned. For the scheduled
-runs above to work, it must accept:
+`src/mittified_monitor/__main__.py` accepts the flags the scheduled
+runs need:
 
 - `--sweep` — run one bounded sweep headless (no UI) and exit.
 - `--miss-audit` — run the weekly miss-audit headless and exit.
+- `--pipeline` — run the whole chain (sweep → graph → gates →
+  scoring → morning queue → learning) and exit.
 
-With no arguments the exe opens the tkinter triage UI as today. Until
-those flags exist, run sweeps from the UI or from
-`py -m mittified_monitor` in the source tree.
+With no arguments it opens the tkinter triage UI. The flags are
+implemented in the source tree, so the scheduled tasks work as soon
+as steps 2–3 are done — there is no separate install step.
 
-## 9. Verify the install
+## 8. Verify the install
 
-1. Run once by hand (no scheduler):
+1. Run once by hand (no scheduler), from the project root:
    ```
-   "C:\Program Files\MittifiedMonitor\MittifiedMonitor.exe" --sweep
+   set PYTHONPATH=src;slices
+   .venv\Scripts\python.exe -m mittified_monitor --sweep
    ```
 2. Check `%LOCALAPPDATA%\MittifiedMonitor` — you should see a fresh
    `config.ini` (created from the shipped real-feed defaults on first
@@ -163,27 +193,36 @@ those flags exist, run sweeps from the UI or from
    (Older versions of this guide said to look for decisions/performance/
    miss-audit ledgers here — those files only appear after triage
    decisions and learning runs, not after a first sweep.)
-3. Launch the app with no arguments — the triage queue opens.
+3. Launch the app with no arguments — the triage queue opens:
+   ```
+   cd src
+   ..\.venv\Scripts\python.exe -m mittified_monitor
+   ```
 
-## 10. Uninstall
+## 9. Uninstall
 
 ```
 schtasks /delete /tn "MittifiedMonitor\Sweeps" /f
 schtasks /delete /tn "MittifiedMonitor\MissAudit" /f
 ```
 
-Then delete `C:\Program Files\MittifiedMonitor` and, if you want all
-local data gone too, `%LOCALAPPDATA%\MittifiedMonitor`.
+Then delete the project folder (`%USERPROFILE%\mittified-monitor`,
+including its `.venv`) and, if you want all local data gone too,
+`%LOCALAPPDATA%\MittifiedMonitor`.
 
-## 11. Troubleshooting
+## 10. Troubleshooting
 
 - **`py` is not recognized** — Python was installed without "Add to PATH".
   Re-run the installer with the box ticked.
 - **`git` is not recognized** — install Git for Windows (step 1.3) and
   re-open Command Prompt.
-- **SmartScreen "Windows protected your PC"** — this is an unsigned local
-  build. Click "More info" → "Run anyway". (Signing is a paid cert; $0
-  build stays unsigned.)
+- **`No module named mittified_monitor`** — the package lives in `src/`
+  and `python -m` only finds it when `src` is on `sys.path`. Either run
+  from `src/` (step 4, method B) or set `PYTHONPATH=src;slices` first
+  (step 4, method A). Do not move the package out of `src/` to fix this.
+- **`.venv\Scripts\python.exe` is not recognized** — the venv was never
+  created, or the Command Prompt is not in the project root. Re-run
+  step 3 from the project root.
 - **XML import error 0x80041319 / "task name" mismatch** — the `/tn` in
   the schtasks command must equal the `<URI>` in the XML.
 - **Sweep runs but nothing is collected** — check the network requirement:

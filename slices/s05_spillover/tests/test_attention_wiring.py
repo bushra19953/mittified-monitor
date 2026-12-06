@@ -17,7 +17,7 @@ import json
 import random
 from datetime import datetime, timedelta, timezone
 
-from mittified_monitor.core.models import AssetPacket, to_dict
+from mittified_monitor.core.models import AssetPacket, to_dict, utcnow
 from s01_foundation.pacing import Pacer
 from s02_sweep.sweep import RecordedSampleAdapter, SweepRunner
 from s05_spillover.attention import (
@@ -25,6 +25,7 @@ from s05_spillover.attention import (
     load_attention,
     shift_attention,
 )
+from s05_spillover.origin_trace import save_ledger
 from s05_spillover.textutil import to_iso
 
 NOW = "2026-12-01T08:00:00+00:00"
@@ -137,24 +138,42 @@ def test_sweep_runner_applies_attention_end_to_end(tmp_path):
 def test_fresh_runner_reloads_persisted_attention(tmp_path):
     base = str(tmp_path)
     fixtures = {s: _fixture(tmp_path, s) for s in ("youtube", "tiktok")}
+    # Task-48 wiring contract: the persisted first-break ledger is the
+    # source of truth — a run recomputes the map from it after every
+    # pass, so the ledger the map was applied from must be the persisted
+    # one, or the run's own recorded breaks (the fixtures carry new
+    # stories) replace the manually applied map at the end of the run.
+    ledger = _ledger()
+    save_ledger(f"{base}/first_breaks.json", ledger)
     first = SweepRunner(base=base, max_items_per_surface=2,
                         max_items_total=50)
-    first.apply_attention(_ledger())
+    first.apply_attention(ledger)
+    # `now` is real-now (not the fixed NOW): the breaks this run records
+    # must stay inside the 7-day attention window whenever the test runs.
+    now = utcnow()
     first.run([RecordedSampleAdapter(s, fixtures[s]) for s in
-               ("youtube", "tiktok")], now=NOW)
+               ("youtube", "tiktok")], now=now)
 
-    # A new runner, no ledger handed in: the earned intervals still apply.
+    # The run recorded the fixtures' new stories (tiktok 5, youtube 1),
+    # so the recomputed map is: tiktok 8/10 -> 20 min, youtube 1/10 and
+    # instagram 1/10 -> 90 min baseline. A new runner, no ledger handed
+    # in, reloads exactly that map from attention.json.
     second = SweepRunner(base=base, max_items_per_surface=2,
                          max_items_total=50)
     assert second.poll_interval_min("tiktok") == 20
-    assert second.poll_interval_min("youtube") == 1440
+    assert second.poll_interval_min("youtube") == 90
     report = second.run(
         [RecordedSampleAdapter(s, fixtures[s]) for s in
-         ("youtube", "tiktok")], now=NOW)
+         ("youtube", "tiktok")], now=now)
     by_surface = {o.surface: o for o in report.outcomes}
     assert by_surface["tiktok"].poll_interval_min == 20
-    assert by_surface["youtube"].poll_interval_min == 1440
-    assert report.total_packets == 0  # repeat pass: all duplicates
+    assert by_surface["youtube"].poll_interval_min == 90
+    # Repeat pass: the 6 packets from run one are duplicates — but
+    # youtube's cap grew 1 -> 2 because it earned a break, so one more
+    # youtube packet is accepted (the cap-scaling behaviour the map
+    # exists for). The dedup rule itself still holds: no packet_id is
+    # ever stored twice.
+    assert report.total_packets == 1
     assert report.duplicates == 6  # 5 tiktok + 1 youtube from run one
 
 

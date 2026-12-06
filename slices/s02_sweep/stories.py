@@ -7,6 +7,22 @@ the adapters exist so the verdict is encoded in code, the mapping is
 regression-tested offline, and a future unblock is a config flip,
 not a rewrite.
 
+SESSION UNBLOCK (Bushra's pick, 2026-12-06): a logged-in session IS
+now allowed for IG/FB stories — an isolated, read-only Playwright
+``storage_state.json`` from a one-time human login on a DEDICATED
+account (see ``sessions.py``). Both adapters below accept it
+(``session_state``): Instagram transfers the storage-state cookies
+into the instaloader loader's in-memory jar; Facebook fetches Page
+HTML through a Playwright browser context opened with the storage
+state. The session is READ-ONLY (never written, never a post/follow/
+profile change) and HALTS the adapter on the first captcha or 429 —
+no retry, no evasion. When no session file exists the adapters keep
+their anonymous behaviour exactly (the verdict above still holds
+for the anonymous path). NOT WIRED into the sweep by this change:
+the coordinator wires it after the human one-time login creates the
+real file — see ``sessions.py`` for the steps. TikTok stories stay
+login-free and are never touched by the session path.
+
 Instagram — BLOCKED (login-gated), proven live 2026-12-06, this VM:
   * Docs: instaloader CLI ``--stories`` "Requires login";
     PyPI: "being logged in allows to download stories".
@@ -173,6 +189,24 @@ from datetime import datetime, timedelta, timezone
 
 from mittified_monitor.core.models import AssetPacket, utcnow
 
+# Dual import context: under `python -m mittified_monitor` the
+# slices/ dir is on sys.path (package form works); slice tests run
+# with the slice dir itself on sys.path (bare form works).
+try:
+    from s02_sweep.sessions import (
+        SessionBrowser,
+        apply_session_cookies_to_loader,
+        is_halt_exception,
+        load_session_state,
+    )
+except ImportError:  # noqa: E402
+    from sessions import (  # noqa: E402
+        SessionBrowser,
+        apply_session_cookies_to_loader,
+        is_halt_exception,
+        load_session_state,
+    )
+
 # Handles verified public + live-fetchable (posts) anonymously 2026-12-06.
 # The stories adapters take the same handle set as instagram.py; the
 # config key is authoritative at runtime (build_*_stories_adapters).
@@ -265,6 +299,19 @@ def storyitem_to_packet(item, handle: str,
     )
 
 
+def _default_session_applier(loader, session_state) -> int:
+    """Apply a session state to a stories loader (default seam).
+
+    A loader with its own ``apply_session`` (the real
+    :class:`_RealStoriesLoader`) uses it; any other loader falls
+    back to the generic cookie-jar transfer in sessions.py.
+    """
+    apply = getattr(loader, "apply_session", None)
+    if callable(apply):
+        return apply(session_state)
+    return apply_session_cookies_to_loader(loader, session_state)
+
+
 class InstagramStoriesAdapter:
     """Poll public Instagram profiles' stories via instaloader.
 
@@ -276,20 +323,47 @@ class InstagramStoriesAdapter:
     circuit breaker (task 9) with the blocked reason and returns [],
     and later polls in the same process stay no-ops. Private
     profiles are skipped, never collected.
+
+    ``session_state`` (a :class:`sessions.SessionState`, or a path
+    to a storage_state.json — loaded once here) switches the
+    adapter to the logged-in session path (Bushra's pick
+    2026-12-06): the storage-state cookies are applied to the
+    loader's in-memory jar exactly once, before the first handle,
+    via ``session_applier`` (default: the loader's own
+    ``apply_session`` when it has one, else
+    ``sessions.apply_session_cookies_to_loader``). The session is
+    read-only and never written back. When ``session_state`` is
+    None the adapter stays anonymous (``session_mode ==
+    "anonymous"``) with zero behaviour change. A captcha / 429
+    from the loader trips the breaker AND sets ``halted`` /
+    ``halt_reason`` — the adapter stops, never retries into the
+    flag. A session that cannot be applied trips the breaker too
+    (never a silent fall back to anonymous).
     """
 
     surface = "instagram"
 
     def __init__(self, handles, loader=None, sleep=None,
-                 min_interval_s: float = 2.0):
+                 min_interval_s: float = 2.0, session_state=None,
+                 session_applier=None):
         self.handles = [h.lstrip("@") for h in handles if h and h.strip()]
         self._loader = loader
         self._sleep = sleep or time.sleep
         self._min_interval_s = min_interval_s
+        if isinstance(session_state, str):
+            session_state = load_session_state(session_state)
+        self._session_state = session_state
+        self.session_mode = ("session" if session_state is not None
+                             else "anonymous")
+        self._session_applier = session_applier or _default_session_applier
+        self._session_applied = False
         self._last_fetch = 0.0
         self.circuit_open = False
         self.circuit_reason = ""
         self.blocked_reason = ""
+        # Halt (task 9): set only by a captcha / 429 trip.
+        self.halted = False
+        self.halt_reason = ""
         self.skipped_private: list[str] = []
         self.last_errors: list[str] = []
 
@@ -300,11 +374,27 @@ class InstagramStoriesAdapter:
             self._sleep(self._min_interval_s - elapsed)
         self._last_fetch = time.monotonic()
 
-    def _trip(self, reason: str) -> None:
+    def _trip(self, reason: str, halt: bool = False) -> None:
         self.circuit_open = True
         self.circuit_reason = reason
         self.blocked_reason = reason
         self.last_errors.append(reason)
+        if halt:
+            self.halted = True
+            self.halt_reason = reason
+
+    def _apply_session(self) -> bool:
+        """Apply the session cookies once. False -> breaker tripped."""
+        if self._session_state is None or self._session_applied:
+            return True
+        try:
+            self._session_applier(self._loader, self._session_state)
+        except Exception as exc:
+            self._trip("session could not be applied: "
+                       f"{type(exc).__name__}: {exc}")
+            return False
+        self._session_applied = True
+        return True
 
     def poll(self, ctx) -> list[AssetPacket]:
         now = ctx.now or utcnow() if ctx is not None else utcnow()
@@ -315,10 +405,14 @@ class InstagramStoriesAdapter:
         if self._loader is None:
             try:
                 from instagram import InstaloaderLoader
-                self._loader = _RealStoriesLoader(InstaloaderLoader())
+                self._loader = _RealStoriesLoader(
+                    InstaloaderLoader(),
+                    session_state=self._session_state)
             except ImportError as exc:
                 self._trip(f"instaloader not installed: {exc}")
                 return []
+        if not self._apply_session():
+            return []
         packets: list[AssetPacket] = []
         for handle in self.handles:
             if self.circuit_open:
@@ -327,6 +421,9 @@ class InstagramStoriesAdapter:
             try:
                 profile = self._loader.profile(handle)
             except Exception as exc:
+                if is_halt_exception(exc):
+                    self._trip(f"{type(exc).__name__}: {exc}", halt=True)
+                    break
                 if type(exc).__name__ in _LOGIN_EXCEPTION_NAMES:
                     self._trip(f"{type(exc).__name__}: {exc}")
                     break
@@ -340,6 +437,9 @@ class InstagramStoriesAdapter:
                 stories = self._loader.get_stories(
                     [getattr(profile, "userid", None)])
             except Exception as exc:
+                if is_halt_exception(exc):
+                    self._trip(f"{type(exc).__name__}: {exc}", halt=True)
+                    break
                 if type(exc).__name__ in _LOGIN_EXCEPTION_NAMES:
                     self._trip(f"{type(exc).__name__}: {exc}")
                     break
@@ -353,6 +453,9 @@ class InstagramStoriesAdapter:
                         if packet is not None:
                             packets.append(packet)
             except Exception as exc:
+                if is_halt_exception(exc):
+                    self._trip(f"{type(exc).__name__}: {exc}", halt=True)
+                    break
                 if type(exc).__name__ in _LOGIN_EXCEPTION_NAMES:
                     self._trip(f"{type(exc).__name__}: {exc}")
                     break
@@ -366,16 +469,26 @@ class InstagramStoriesAdapter:
 
 
 class _RealStoriesLoader:
-    """Adapt InstaloaderLoader (profile-only) to the stories protocol."""
+    """Adapt InstaloaderLoader (profile-only) to the stories protocol.
 
-    def __init__(self, base):
+    With a ``session_state`` the storage-state cookies are applied
+    to the instaloader context's in-memory cookie jar exactly once
+    (in :meth:`apply_session`, called by the adapter before the
+    first handle and re-checked in :meth:`get_stories`), so
+    ``get_stories`` runs logged-in instead of raising
+    LoginRequiredException. The file itself is never written.
+    """
+
+    def __init__(self, base, session_state=None):
         self._base = base
         self._instaloader = None
+        self._session_state = session_state
+        self._session_applied = False
 
     def profile(self, username: str):
         return self._base.profile(username)
 
-    def get_stories(self, userids):
+    def _ensure_instaloader(self):
         import instaloader
 
         if self._instaloader is None:
@@ -383,7 +496,30 @@ class _RealStoriesLoader:
                 download_pictures=False, download_videos=False,
                 download_video_thumbnails=False, save_metadata=False,
                 compress_json=False, quiet=True)
-        return self._instaloader.get_stories(userids=userids)
+        return self._instaloader
+
+    def apply_session(self, session_state=None) -> int:
+        """Apply storage-state cookies to the instaloader jar (once).
+
+        Returns the number of cookies applied (0 when no session
+        is configured). Raises SessionFileError when the loader
+        exposes no cookie jar.
+        """
+        state = session_state if session_state is not None \
+            else self._session_state
+        if state is None or self._session_applied:
+            return 0
+        loader = self._ensure_instaloader()
+        count = apply_session_cookies_to_loader(loader, state)
+        self._session_applied = True
+        return count
+
+    def get_stories(self, userids):
+        loader = self._ensure_instaloader()
+        if self._session_state is not None \
+                and not self._session_applied:
+            self.apply_session()
+        return loader.get_stories(userids=userids)
 
 
 def _decode_story_id(raw: str) -> str:
@@ -508,12 +644,29 @@ class FacebookStoriesAdapter:
     If a bucket ever ships items, they map to ``kind="story"``
     packets. A page whose HTML has no bucket at all is a soft
     failure in ``last_errors`` (layout change, not a block).
+
+    ``session_state`` (a :class:`sessions.SessionState`, or a path
+    to a storage_state.json — loaded once here) switches the
+    adapter to the logged-in session path (Bushra's pick
+    2026-12-06): Page HTML is fetched through a Playwright browser
+    context opened with the storage state (``browser`` injectable,
+    ``browser_factory`` injectable; None builds the real
+    :class:`sessions.SessionBrowser`), so a logged-in Page HTML
+    carries story content instead of a 302 to login.php. The
+    session is read-only — the browser only navigates and reads
+    page content, never a post/follow/profile change. When
+    ``session_state`` is None the adapter keeps its anonymous
+    opener with zero behaviour change. A captcha / 429 halts the
+    adapter mid-pass (``halted`` / ``halt_reason`` set, remaining
+    pages never fetched, no retry); packets already collected
+    before the halt are still returned.
     """
 
     surface = "facebook"
 
     def __init__(self, pages=None, opener=None, sleep=None,
-                 min_interval_s: float = 2.0):
+                 min_interval_s: float = 2.0, session_state=None,
+                 browser=None, browser_factory=None):
         from facebook import DEFAULT_PAGES, page_url
 
         self.pages = [p for p in (pages or list(DEFAULT_PAGES)) if p]
@@ -521,11 +674,38 @@ class FacebookStoriesAdapter:
         self._opener = opener
         self._sleep = sleep or time.sleep
         self._min_interval_s = min_interval_s
+        if isinstance(session_state, str):
+            session_state = load_session_state(session_state)
+        self._session_state = session_state
+        self.session_mode = ("session" if session_state is not None
+                             else "anonymous")
+        self._browser = browser
+        self._browser_factory = browser_factory
         self._last_fetch = 0.0
         self.blocked_reason = ""
+        # Halt (task 9): set only by a captcha / 429 trip.
+        self.halted = False
+        self.halt_reason = ""
         self.empty_buckets: list[str] = []
         self.live_buckets: list[dict] = []
         self.last_errors: list[str] = []
+
+    def _session_opener(self):
+        """The fetch callable for the session path (browser fetch).
+
+        Builds the real SessionBrowser lazily on first use so an
+        adapter constructed with a session but never polled never
+        touches Playwright. Playwright itself is imported lazily
+        on the first fetch; a missing install raises
+        PlaywrightNotInstalledError out of ``poll`` (caught there
+        and re-raised as FacebookBlockedError — the surface is
+        failed, never silently anonymous).
+        """
+        if self._browser is None:
+            self._browser = SessionBrowser(
+                self._session_state,
+                browser_factory=self._browser_factory)
+        return self._browser.fetch
 
     def _pace(self) -> None:
         now = time.monotonic()
@@ -538,20 +718,47 @@ class FacebookStoriesAdapter:
         from facebook import FacebookBlockedError, _default_opener
 
         now = ctx.now or utcnow() if ctx is not None else utcnow()
-        opener = self._opener or _default_opener
         self.empty_buckets = []
         self.live_buckets = []
         self.last_errors = []
         self.blocked_reason = ""
+        self.halted = False
+        self.halt_reason = ""
         packets: list[AssetPacket] = []
+        if self._session_state is not None:
+            opener = self._session_opener()
+        else:
+            opener = self._opener or _default_opener
         for page in self.pages:
             self._pace()
             try:
                 html = opener(self._page_url(page))
-            except FacebookBlockedError as exc:
-                self.last_errors.append(str(exc))
-                continue
-            except Exception as exc:  # transport failure, not a block
+            except Exception as exc:
+                # Matched by NAME, not identity: stories.py may import
+                # sessions.py as `s02_sweep.sessions` (package form,
+                # once sweep.py has put slices/ on sys.path) while a
+                # test raises the bare `sessions.SessionHaltError` —
+                # same convention as instagram.py's
+                # _CIRCUIT_EXCEPTION_NAMES. A SessionHaltError is a
+                # captcha / 429: stop the adapter mid-pass — remaining
+                # pages are never fetched, no retry. Packets already
+                # collected before the halt are still returned.
+                name = type(exc).__name__
+                if name == "SessionHaltError":
+                    reason = getattr(exc, "reason", str(exc))
+                    self.halted = True
+                    self.halt_reason = reason
+                    self.blocked_reason = reason
+                    self.last_errors.append(reason)
+                    break
+                if name == "PlaywrightNotInstalledError":
+                    raise FacebookBlockedError(
+                        "facebook stories: session browser unavailable: "
+                        f"{exc}") from exc
+                if isinstance(exc, FacebookBlockedError):
+                    self.last_errors.append(str(exc))
+                    continue
+                # Transport failure, not a block.
                 self.last_errors.append(f"{page}: "
                                         f"{type(exc).__name__}: {exc}")
                 continue
@@ -589,13 +796,19 @@ class FacebookStoriesAdapter:
         return packets
 
 
-def build_instagram_stories_adapters(config, loader=None):
+def build_instagram_stories_adapters(config, loader=None,
+                                     session_state=None):
     """Build the Instagram stories adapter from the plain-text config.
 
     Reads ``[mirrors] instagram`` (same handles as the posts
-    adapter). Empty -> []. NOT WIRED into the sweep: the surface is
-    login-blocked (see module docstring); wire only after a live
-    anonymous unblock is proven.
+    adapter). Empty -> []. ``session_state`` is a
+    :class:`sessions.SessionState` (or a storage_state.json path);
+    None keeps the adapter anonymous. It is NOT auto-resolved from
+    config here — the coordinator calls
+    ``sessions.session_state_from_config(config)`` and passes the
+    result in. NOT WIRED into the sweep: wire only after the human
+    one-time login has created the real session file (see
+    ``sessions.py``).
     """
     handles: list[str] = []
     try:
@@ -608,21 +821,32 @@ def build_instagram_stories_adapters(config, loader=None):
             handles.append(handle)
     if not handles:
         return []
-    return [InstagramStoriesAdapter(handles, loader=loader)]
+    return [InstagramStoriesAdapter(handles, loader=loader,
+                                    session_state=session_state)]
 
 
-def build_facebook_stories_adapters(config, opener=None):
+def build_facebook_stories_adapters(config, opener=None,
+                                    session_state=None, browser=None,
+                                    browser_factory=None):
     """Build the Facebook stories adapter from the plain-text config.
 
     Reads ``[facebook] pages`` (same Pages as the posts adapter).
-    NOT WIRED into the sweep: story CONTENT is login-blocked (see
-    module docstring) — the adapter can only record presence
-    (``live_buckets``), never packets, until a live anonymous
-    content route is proven.
+    ``session_state`` is a :class:`sessions.SessionState` (or a
+    storage_state.json path); None keeps the adapter anonymous. It
+    is NOT auto-resolved from config here — the coordinator calls
+    ``sessions.session_state_from_config(config)`` and passes the
+    result in. NOT WIRED into the sweep: story CONTENT is
+    login-blocked anonymously (see module docstring) — the adapter
+    can only record presence (``live_buckets``), never packets,
+    until the human one-time login has created the real session
+    file (see ``sessions.py``).
     """
     from facebook import pages_from_config
 
     pages = pages_from_config(config)
     if not pages:
         return []
-    return [FacebookStoriesAdapter(pages, opener=opener)]
+    return [FacebookStoriesAdapter(pages, opener=opener,
+                                   session_state=session_state,
+                                   browser=browser,
+                                   browser_factory=browser_factory)]

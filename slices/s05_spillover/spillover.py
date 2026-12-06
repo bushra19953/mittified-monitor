@@ -7,6 +7,18 @@ least ``min_surfaces`` distinct surfaces inside ``window_hours`` of the
 first packet. The origin surface is where the earliest packet appeared —
 that is the surface the system must learn breaks leads first (task 45).
 
+THE CLOCK IS THE PUBLISHED DATE. Grouping/sorting run on the packet's
+effective date — ``metrics["published"]``, else ``metrics["posted_at"]``,
+else ``captured_at`` — via the shared helper in ``s07_gates.clustering``
+(the same ``_effective_date`` the clustering slice uses, so spillover
+and clustering agree on when a story happened). Capture time is only
+the fallback when no published date exists. The old capture-time clock
+flattened months of backfill into one "event": every packet in the live
+store was captured inside ~3 hours, so a 104-packet ``AI`` group whose
+published dates span 2024-06-04..2026-12-06 read as a single burst.
+Packets with no parseable date on any clock are excluded — a story can
+never be built on a guessed date (same rule as ``correlation.py``).
+
 Entity signatures come from the canonical roster (slice s03). Without a
 roster, packets cannot be grouped into incidents at all and the function
 returns no events — guessing incidents from bare keywords would flood the
@@ -16,11 +28,13 @@ feed, so the refusal is explicit, not silent.
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime
 
 from mittified_monitor.core.models import AssetPacket
+from s07_gates.clustering import _effective_date
 
 from .models import SpilloverEvent
-from .textutil import hours_between, normalize_text, parse_ts
+from .textutil import normalize_text, parse_ts, to_iso
 
 
 def _signature(packet: AssetPacket, roster: list[str]) -> tuple[str, ...]:
@@ -43,46 +57,62 @@ def detect_spillover(
 ) -> list[SpilloverEvent]:
     """Group packets into incidents and return the ones that spilled over.
 
-    Only packets matching at least one roster entity take part. Groups are
-    split when a later packet lands more than ``window_hours`` after the
-    group's first packet (a new flare-up is a new incident, not the old one
-    dragging on). Events are returned earliest-first.
+    Only packets matching at least one roster entity take part. Groups
+    are split when a later packet's PUBLISHED date lands more than
+    ``window_hours`` after the group's first packet's published date (a
+    new flare-up is a new incident, not the old one dragging on). All
+    timestamps on the returned events (``origin_at``, ``first_seen_at``,
+    ``last_seen_at``, per-surface first-seen) are published-clock times;
+    capture time is used only inside ``_effective_date`` as the fallback
+    when a packet carries no published date. Events are returned
+    earliest-first.
     """
     if not entity_roster:
         return []
-    groups: dict[tuple[str, ...], list[AssetPacket]] = {}
-    for packet in sorted(packets, key=lambda p: parse_ts(p.captured_at)):
+    # (packet, effective date) pairs on the publish clock. Packets with
+    # no parseable date on any clock are excluded, never guessed.
+    dated: list[tuple[AssetPacket, datetime]] = []
+    for packet in packets:
+        eff = _effective_date(packet)
+        if eff is None:
+            continue
+        dated.append((packet, eff))
+    groups: dict[tuple[str, ...], list[tuple[AssetPacket, datetime]]] = {}
+    for packet, eff in sorted(dated, key=lambda item: (item[1], item[0].packet_id)):
         sig = _signature(packet, entity_roster)
         if not sig:
             continue
-        groups.setdefault(sig, []).append(packet)
+        groups.setdefault(sig, []).append((packet, eff))
 
     events: list[SpilloverEvent] = []
     for sig, group in groups.items():
-        # Split the group into window-bounded bursts.
-        bursts: list[list[AssetPacket]] = []
-        for packet in group:
-            if bursts and hours_between(bursts[-1][0].captured_at, packet.captured_at) <= window_hours:
-                bursts[-1].append(packet)
+        # Split the group into window-bounded bursts on the publish clock.
+        # The span is measured from each burst's FIRST packet (strict span,
+        # not a chained gap: a slow drumbeat is not one burst).
+        bursts: list[list[tuple[AssetPacket, datetime]]] = []
+        for packet, eff in group:
+            if bursts and (eff - bursts[-1][0][1]).total_seconds() / 3600.0 <= window_hours:
+                bursts[-1].append((packet, eff))
             else:
-                bursts.append([packet])
+                bursts.append([(packet, eff)])
         for burst in bursts:
             surfaces: dict[str, str] = {}
-            for packet in burst:
-                surfaces.setdefault(packet.platform, packet.captured_at)
+            for packet, eff in burst:
+                surfaces.setdefault(packet.platform, to_iso(eff))
             if len(surfaces) < min_surfaces:
                 continue
-            first = burst[0]
+            first_packet, first_eff = burst[0]
+            first_iso = to_iso(first_eff)
             events.append(
                 SpilloverEvent(
-                    event_id=_event_id(sig, first.captured_at),
+                    event_id=_event_id(sig, first_iso),
                     entities=list(sig),
-                    origin_platform=first.platform,
-                    origin_at=first.captured_at,
+                    origin_platform=first_packet.platform,
+                    origin_at=first_iso,
                     surfaces=surfaces,
-                    first_seen_at=first.captured_at,
-                    last_seen_at=burst[-1].captured_at,
-                    packet_ids=[p.packet_id for p in burst],
+                    first_seen_at=first_iso,
+                    last_seen_at=to_iso(burst[-1][1]),
+                    packet_ids=[p.packet_id for p, _ in burst],
                 )
             )
     events.sort(key=lambda e: parse_ts(e.first_seen_at))

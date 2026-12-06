@@ -361,6 +361,55 @@ def test_same_creator_rule_excludes_news_outlets():
     assert len(clusters) == 2
 
 
+def test_fallback_only_for_unknown_creators_when_graph_known():
+    # Entity-graph wiring (2026-12-06): with known_creators given, the
+    # text fallback fires only when BOTH packets are entity-less AND
+    # neither creator is in the graph.
+    a = pkt("u1", "some random text with no entities", [],
+            handle="BrandNewCreator")
+    b = pkt("u2", "some random text with no entities", [],
+            handle="BrandNewCreator")
+    # Both unknown: fallback merges.
+    assert len(cluster_packets([a, b], known_creators={"someoneelse"})) == 1
+    # Both known: fallback must not fire — two singletons.
+    assert len(cluster_packets(
+        [a, b], known_creators={"brandnewcreator"})) == 2
+    # One known, one unknown: still no fallback merge.
+    c = pkt("u3", "some random text with no entities", [],
+            handle="OtherNewCreator")
+    assert len(cluster_packets(
+        [a, c], known_creators={"brandnewcreator"})) == 2
+    # No graph (known_creators=None): previous behaviour — merges.
+    assert len(cluster_packets([a, b])) == 1
+
+
+def test_fallback_never_rescues_below_threshold_entity_overlap():
+    # Two packets sharing exactly 1 entity with identical text: the
+    # entity rule needs 2, and the fallback must NOT rescue them just
+    # because their text overlaps — they carry entities, so they are
+    # not brand-new unknown creators.
+    a = pkt("e1", "some random text with no entities", ["SharedOne"])
+    b = pkt("e2", "some random text with no entities", ["SharedOne"],
+            handle="CreatorBeta")
+    assert len(cluster_packets([a, b], min_shared_entities=2,
+                               known_creators=set())) == 2
+
+
+def test_fallback_eligible_when_only_entity_is_own_handle():
+    # A new creator's packets always carry their own handle as an
+    # entity (s03 enrich emits it) — that alone must NOT disqualify
+    # them from the fallback: it is identity, not a story signal, and
+    # one shared handle can never satisfy min_shared_entities=2.
+    a = pkt("h1", "some random text with no entities", ["BrandNewCreator"],
+            handle="BrandNewCreator")
+    b = pkt("h2", "some random text with no entities", ["BrandNewCreator"],
+            handle="BrandNewCreator")
+    assert len(cluster_packets([a, b], min_shared_entities=2,
+                               known_creators={"someoneelse"})) == 1
+    assert len(cluster_packets([a, b], min_shared_entities=2,
+                               known_creators={"brandnewcreator"})) == 2
+
+
 def test_parse_ts_handles_rfc2822_and_iso():
     from datetime import datetime, timezone
 

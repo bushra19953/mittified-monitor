@@ -11,7 +11,13 @@
      and Rajab in packets.jsonl). With no peer data yet it honestly
      reports nothing to audit. Hidden: true, so no console window
      flashes. Runs as the interactive user (LeastPrivilege), same as
-     the sweeps task. -->
+     the sweeps task.
+     RUN METHOD (2026-12-06, second-brain decision): the venv, not the
+     exe — same as the sweeps task. Windows .exe packaging is SKIPPED
+     while stages 1A-1D are still evolving. The task runs the project
+     venv's python with -m mittified_monitor plus the miss-audit flag;
+     INSTALL.md and the sweeps XML header for the %USERPROFILE% /
+     WorkingDirectory=src/ notes. -->
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Date>2026-12-06T00:00:00</Date>
@@ -55,9 +61,9 @@
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>C:\Program Files\MittifiedMonitor\MittifiedMonitor.exe</Command>
-      <Arguments>--miss-audit</Arguments>
-      <WorkingDirectory>C:\Program Files\MittifiedMonitor</WorkingDirectory>
+      <Command>%USERPROFILE%\mittified-monitor\.venv\Scripts\python.exe</Command>
+      <Arguments>-m mittified_monitor --miss-audit</Arguments>
+      <WorkingDirectory>%USERPROFILE%\mittified-monitor\src</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>

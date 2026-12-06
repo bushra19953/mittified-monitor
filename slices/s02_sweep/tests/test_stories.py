@@ -12,9 +12,12 @@ bucket ids, no instaloader calls.
 """
 
 from datetime import datetime, timezone
+import json
 
 import pytest
 
+from facebook import FacebookBlockedError
+from sessions import SessionHaltError, load_session_state
 from stories import (
     FACEBOOK_BLOCKED_REASON,
     FacebookStoriesAdapter,
@@ -338,3 +341,232 @@ def test_build_facebook_stories_adapters_reads_pages_key():
         FakeConfig({("facebook", "pages"): "duckybhaivlogs"}))
     assert len(adapters) == 1
     assert adapters[0].pages == ["duckybhaivlogs"]
+
+
+# --- logged-in session plumbing (Bushra's pick, 2026-12-06) -----------
+
+def _write_session_state(tmp_path):
+    """Fake storage_state.json (fake cookie values only)."""
+    path = tmp_path / "storage_state.json"
+    path.write_text(json.dumps({
+        "cookies": [
+            {"name": "sessionid", "value": "fixture-sessionid",
+             "domain": ".instagram.com", "path": "/",
+             "expires": -1, "secure": True, "httpOnly": True},
+        ],
+        "origins": [],
+    }), encoding="utf-8")
+    return str(path)
+
+
+class CountingFakeStoriesLoader(FakeStoriesLoader):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.profile_calls = 0
+        self.get_stories_calls = 0
+
+    def profile(self, handle):
+        self.profile_calls += 1
+        return super().profile(handle)
+
+    def get_stories(self, userids):
+        self.get_stories_calls += 1
+        return super().get_stories(userids)
+
+
+class RecordingApplier:
+    """Test seam: records session application, applies nothing real."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    def __call__(self, loader, session_state):
+        self.calls.append((loader, session_state))
+        return 1
+
+
+class FakeFetchBrowser:
+    """SessionBrowser stand-in: fetch(url) via a handler."""
+
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls: list[str] = []
+
+    def fetch(self, url):
+        self.calls.append(url)
+        return self._handler(url)
+
+
+def _ig_loader_with_stories():
+    return CountingFakeStoriesLoader(
+        {"mittified": FakeProfile(userid=1)},
+        [FakeStory([FakeStoryItem()])])
+
+
+def test_instagram_session_applied_once_and_packets_flow(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+    applier = RecordingApplier()
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=_ig_loader_with_stories(),
+        sleep=lambda s: None, session_state=state,
+        session_applier=applier)
+    assert adapter.session_mode == "session"
+    packets = adapter.poll(FakeCtx())
+    assert len(packets) == 1 and packets[0].kind == "story"
+    assert len(applier.calls) == 1
+    assert applier.calls[0][1] is state
+    assert adapter.circuit_open is False
+    # Second poll does not re-apply the session (the fake loader
+    # replays the same story, so packets flow again — the point is
+    # the applier ran exactly once).
+    assert len(adapter.poll(FakeCtx())) == 1
+    assert len(applier.calls) == 1
+
+
+def test_instagram_session_accepts_a_path_string(tmp_path):
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=_ig_loader_with_stories(),
+        sleep=lambda s: None,
+        session_state=_write_session_state(tmp_path),
+        session_applier=RecordingApplier())
+    assert adapter.session_mode == "session"
+    assert len(adapter.poll(FakeCtx())) == 1
+
+
+def test_instagram_anonymous_never_applies_a_session():
+    applier = RecordingApplier()
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=_ig_loader_with_stories(),
+        sleep=lambda s: None, session_applier=applier)
+    assert adapter.session_mode == "anonymous"
+    assert len(adapter.poll(FakeCtx())) == 1
+    assert applier.calls == []
+
+
+def test_instagram_session_captcha_halts_and_latches(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+    loader = CountingFakeStoriesLoader(
+        {"mittified": FakeProfile(userid=1)},
+        _exc("TooManyRequestsException",
+             "captcha challenge required"))
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=loader, sleep=lambda s: None,
+        session_state=state, session_applier=RecordingApplier())
+    assert adapter.poll(FakeCtx()) == []
+    assert adapter.circuit_open is True
+    assert adapter.halted is True
+    assert "captcha" in adapter.halt_reason.lower()
+    # Latched: the second poll never touches the loader again.
+    assert adapter.poll(FakeCtx()) == []
+    assert loader.get_stories_calls == 1
+
+
+def test_instagram_session_429_message_halts(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+    loader = CountingFakeStoriesLoader(
+        {"mittified": FakeProfile(userid=1)},
+        Exception("HTTP 429 Too Many Requests"))
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=loader, sleep=lambda s: None,
+        session_state=state, session_applier=RecordingApplier())
+    assert adapter.poll(FakeCtx()) == []
+    assert adapter.halted is True
+    assert "429" in adapter.halt_reason
+
+
+def test_instagram_session_apply_failure_trips_breaker_no_poll(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+    loader = _ig_loader_with_stories()
+
+    def failing_applier(_loader, _state):
+        raise RuntimeError("no cookie jar on this loader")
+
+    adapter = InstagramStoriesAdapter(
+        ["mittified"], loader=loader, sleep=lambda s: None,
+        session_state=state, session_applier=failing_applier)
+    assert adapter.poll(FakeCtx()) == []
+    assert adapter.circuit_open is True
+    assert "session could not be applied" in adapter.blocked_reason
+    # Never silently fell back to anonymous: no profile was read.
+    assert loader.profile_calls == 0
+
+
+def test_facebook_session_uses_browser_not_opener(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+
+    def opener(url):
+        raise AssertionError("anonymous opener must not be used")
+
+    browser = FakeFetchBrowser(lambda url: FB_WITH_ITEM_HTML)
+    adapter = FacebookStoriesAdapter(
+        ["duckybhaivlogs"], opener=opener, sleep=lambda s: None,
+        min_interval_s=0, session_state=state, browser=browser)
+    assert adapter.session_mode == "session"
+    packets = adapter.poll(FakeCtx())
+    assert len(packets) == 1 and packets[0].kind == "story"
+    assert browser.calls == ["https://www.facebook.com/duckybhaivlogs"]
+    assert adapter.halted is False
+
+
+def test_facebook_session_halt_stops_remaining_pages(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+
+    def handler(url):
+        if "duckybhaivlogs" in url:
+            return FB_WITH_ITEM_HTML
+        if "cnn" in url:
+            raise SessionHaltError("HTTP 429 from facebook: halted")
+        return FB_EMPTY_BUCKET_HTML
+
+    browser = FakeFetchBrowser(handler)
+    adapter = FacebookStoriesAdapter(
+        ["duckybhaivlogs", "cnn", "ThePakistanConnect"],
+        sleep=lambda s: None, min_interval_s=0,
+        session_state=state, browser=browser)
+    packets = adapter.poll(FakeCtx())
+    assert len(packets) == 1  # page 1 collected before the halt
+    assert adapter.halted is True
+    assert "429" in adapter.halt_reason
+    assert adapter.blocked_reason == adapter.halt_reason
+    # Page 3 was never fetched: halt stops the adapter, no retry.
+    assert len(browser.calls) == 2
+    assert all("ThePakistanConnect" not in url for url in browser.calls)
+
+
+def test_facebook_anonymous_keeps_opener_and_never_halts():
+    adapter = FacebookStoriesAdapter(
+        ["duckybhaivlogs"],
+        opener=lambda url: FB_EMPTY_BUCKET_HTML, sleep=lambda s: None,
+        min_interval_s=0)
+    assert adapter.session_mode == "anonymous"
+    assert adapter.poll(FakeCtx()) == []
+    assert adapter.halted is False
+    assert adapter.empty_buckets == ["duckybhaivlogs"]
+
+
+def test_facebook_session_without_playwright_fails_surface(tmp_path):
+    # Real SessionBrowser, no factory, Playwright not installed:
+    # the surface fails loudly instead of silently going anonymous.
+    state = load_session_state(_write_session_state(tmp_path))
+    adapter = FacebookStoriesAdapter(
+        ["duckybhaivlogs"], sleep=lambda s: None, min_interval_s=0,
+        session_state=state)
+    with pytest.raises(FacebookBlockedError,
+                       match="session browser unavailable"):
+        adapter.poll(FakeCtx())
+
+
+def test_builders_pass_session_state_through(tmp_path):
+    state = load_session_state(_write_session_state(tmp_path))
+    ig = build_instagram_stories_adapters(
+        FakeConfig({("mirrors", "instagram"): "mittified"}),
+        session_state=state)
+    assert len(ig) == 1 and ig[0].session_mode == "session"
+    fb = build_facebook_stories_adapters(
+        FakeConfig({("facebook", "pages"): "duckybhaivlogs"}),
+        session_state=state)
+    assert len(fb) == 1 and fb[0].session_mode == "session"
+    # No session -> anonymous, unchanged behaviour.
+    ig_anon = build_instagram_stories_adapters(
+        FakeConfig({("mirrors", "instagram"): "mittified"}))
+    assert ig_anon[0].session_mode == "anonymous"

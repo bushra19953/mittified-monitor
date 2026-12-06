@@ -156,7 +156,11 @@ def test_empty_packets_returns_zeros_and_writes_nothing(tmp_path):
         "blocked_reasons": {}, "leads_written": 0,
         "gated_stories_written": 0, "clusters_written": 0,
         "duplicates_collapsed": 0,
-        "clusters_merged": 0, "rebuilt": False}
+        "clusters_merged": 0, "rebuilt": False,
+        "packets_with_entities": 0, "packets_enriched_rows": 0,
+        "probation_candidates": 0, "probation_candidate_clusters": [],
+        "creator_identities": 0, "mention_nodes_folded": 0,
+        "known_creators": 0}
     assert not os.path.exists(os.path.join(base, "leads.jsonl"))
     assert not os.path.exists(os.path.join(base, "gated_stories.jsonl"))
     assert not os.path.exists(os.path.join(base, "clusters.jsonl"))
@@ -377,3 +381,130 @@ def test_news_group_shape_produces_one_lead(tmp_path):
     assert cluster_rows == [{
         "cluster_id": "cluster-001", "lead_id": "lead-cluster-001",
         "packet_ids": ["n1", "n2"]}]
+
+
+# ---------------------------------------------------------------------------
+# Entity-graph wiring (second-brain decision, 2026-12-06)
+# ---------------------------------------------------------------------------
+
+def _seed_enriched(base: str, rows: list[dict]) -> None:
+    """Write packets_enriched.jsonl rows directly (as the graph stage
+    would): {"packet_id", "metrics": {"entities": [...]}}."""
+    store = JsonlStore("packets_enriched", base)
+    for row in rows:
+        store.append(row)
+
+
+def _seed_graph_snapshot(base: str, node_ids: list[str]) -> None:
+    JsonlStore("graph_state", base).append({
+        "type": "snapshot",
+        "at": "2026-12-06T00:00:00+00:00",
+        "nodes": [{"node_id": nid, "canonical_name": nid,
+                   "last_seen_at": "2026-12-06T00:00:00+00:00"}
+                  for nid in node_ids],
+        "edges": [],
+    })
+
+
+def test_stored_enriched_entities_cluster_at_min_two(tmp_path):
+    """Entities attached ONLY via packets_enriched.jsonl (the packets
+    themselves carry none) still cluster — and only when >= 2 are
+    shared: the stage reads the enriched store."""
+    base = str(tmp_path)
+    a = pkt("p1", "CreatorAlpha responds to CreatorBeta", [])
+    b = pkt("p2", "CreatorBeta replies to CreatorAlpha", [],
+            at="2026-12-01T20:00:00+00:00", platform="instagram",
+            handle="CreatorBeta")
+    _seed_packets(base, [a, b])
+    _seed_enriched(base, [
+        {"packet_id": "p1", "metrics": {"entities": ["creatoralpha", "creatorbeta"]}},
+        {"packet_id": "p2", "metrics": {"entities": ["creatoralpha", "creatorbeta"]}},
+    ])
+    result = run_gates_stage(base)
+
+    assert result["clusters"] == 1
+    assert result["admitted"] == 1
+    assert result["packets_enriched_rows"] == 2
+    assert result["packets_with_entities"] == 2
+    leads = _read(base, "leads")
+    assert leads[0]["entities"] == ["creatoralpha", "creatorbeta"]
+
+
+def test_one_shared_entity_does_not_cluster_at_min_two(tmp_path):
+    """Two packets sharing exactly ONE entity stay split at
+    min_shared_entities=2 — even with near-identical text, which the
+    old fallback would have merged (entities present => no fallback).
+    The texts share 5 content tokens (overlap 0.26, above the 0.25
+    fallback bar) but no shared bigram/trigram in the same order, so
+    the entity backfill mines nothing that would rescue the merge —
+    and the overlap stays below the 0.6 dedupe bar, so the store-wide
+    dedupe cannot fold them either."""
+    base = str(tmp_path)
+    a = pkt("p1", "sunset river market festival lights music dance "
+                  "crowd evening harbor garden bridge", [])
+    b = pkt("p2", "sunset valley garden mountain bridge road river "
+                  "evening window table chair cloud", [],
+            handle="CreatorBeta")
+    _seed_packets(base, [a, b])
+    _seed_enriched(base, [
+        {"packet_id": "p1", "metrics": {"entities": ["sharedone"]}},
+        {"packet_id": "p2", "metrics": {"entities": ["sharedone"]}},
+    ])
+    result = run_gates_stage(base)
+
+    assert result["clusters"] == 2
+    assert result["admitted"] == 0
+    assert result["quarantined"] == 2
+
+
+def _reversed_word_pair(pid_a: str, pid_b: str, handle: str) -> list[AssetPacket]:
+    """Two news packets (outlets emit no handle entity) whose texts
+    share 5 content tokens (overlap 0.26, above the 0.25 fallback bar)
+    but no shared bigram/trigram in the same order, so the entity
+    backfill mines nothing and the pair can only merge via the text
+    fallback — and the overlap stays below the 0.6 dedupe bar, so the
+    store-wide dedupe cannot fold them either."""
+    return [
+        pkt(pid_a, "sunset river market festival lights music dance "
+                   "crowd evening harbor garden bridge", [],
+            platform="news", kind="post", handle=handle),
+        pkt(pid_b, "sunset valley garden mountain bridge road river "
+                   "evening window table chair cloud", [],
+            platform="news", kind="post", handle=handle),
+    ]
+
+
+def test_unknown_creator_clusters_via_fallback_and_is_probation_candidate(tmp_path):
+    """Brand-new unknown creator (entity-less, outlet absent from the
+    graph snapshot) still clusters via the text fallback and is
+    flagged probation_candidate in the audit row and the result."""
+    base = str(tmp_path)
+    _seed_packets(base, _reversed_word_pair("n1", "n2", "BrandNewPress"))
+    _seed_graph_snapshot(base, ["Daily Chronicle"])
+    result = run_gates_stage(base)
+
+    assert result["clusters"] == 1
+    assert result["admitted"] == 1
+    assert result["probation_candidates"] == 1
+    assert result["probation_candidate_clusters"] == ["cluster-001"]
+    rows = _read(base, "gated_stories")
+    assert rows[0]["probation_candidate"] is True
+    # Canonical creator id, not the raw handle: probation operates on
+    # resolved identities (identity wiring, 2026-12-06).
+    assert rows[0]["probation_creators"] == ["brandnewpress"]
+
+
+def test_known_creator_entity_less_pair_stays_split(tmp_path):
+    """Same pair, but the outlet IS in the graph snapshot: the fallback
+    must not fire for a known creator, so the packets stay singletons
+    and nothing is flagged as a probation candidate."""
+    base = str(tmp_path)
+    _seed_packets(base, _reversed_word_pair("n1", "n2", "Daily Chronicle"))
+    _seed_graph_snapshot(base, ["Daily Chronicle"])
+    result = run_gates_stage(base)
+
+    assert result["clusters"] == 2
+    assert result["probation_candidates"] == 0
+    assert result["probation_candidate_clusters"] == []
+    rows = _read(base, "gated_stories")
+    assert all(row["probation_candidate"] is False for row in rows)

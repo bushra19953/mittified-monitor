@@ -158,6 +158,153 @@ def _attention_interval(attention_map: dict | None, surface: str,
     return default
 
 
+# --- Task 48 wiring: first-break ledger production -----------------------
+# The attention map, apply_attention, attention.json reload and the
+# pacing intervals were all built and proven — but nothing in production
+# ever produced the first-break ledger or called apply_attention, so
+# every surface polled at baseline 90 forever. The wiring below closes
+# that gap inside the runner: the sweep itself records first-breaks
+# (task 45) and recomputes attention (task 48) after every pass.
+#
+# The real break signal the sweep can observe is FIRST SIGHTING: a
+# newly accepted primary packet whose story key has never been seen in
+# the store. The surface carrying a story first earns the break; a
+# surface carrying it second earns nothing (first-wins). That is the
+# task-45 definition — the earliest packet that started a story — and
+# it fires on live data today. The literal spike signal (a packet's
+# views >= flash_multiple x its baseline_median_views, task 35) cannot
+# fire yet: 0 packets and 0 roster nodes in the live store carry a
+# baseline_median_views at all, so there is no baseline to break. The
+# spike detector stays wired to reprioritisation as before; once
+# baselines exist it is the same first-sighting check that would
+# record a spiking packet's break.
+
+# Flat-file name for the task-45 first-break ledger inside a data dir:
+# a JSON list of {"platform", "story_id", "at"} records.
+FIRST_BREAK_LEDGER_FILENAME = "first_breaks.json"
+# Story keys keep only this many normalized-text chars (ledger stays small).
+_STORY_KEY_TEXT_MAX = 160
+
+_normalize_text_fn = None
+
+
+def _normalize_text(text: str) -> str:
+    """Lower-case, strip punctuation, collapse whitespace.
+
+    s05's normalize_text when importable; a local equivalent otherwise
+    (same contract, so story keys stay stable either way). The import is
+    attempted once and cached on the module.
+    """
+    global _normalize_text_fn
+    if _normalize_text_fn is None:
+        try:
+            from s05_spillover.textutil import normalize_text as _nt
+            _normalize_text_fn = _nt
+        except ImportError:
+            slices_dir = os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))
+            if slices_dir not in sys.path:
+                sys.path.insert(0, slices_dir)
+            try:
+                from s05_spillover.textutil import normalize_text as _nt
+                _normalize_text_fn = _nt
+            except ImportError:
+                import re as _re
+                import string as _string
+                _punct = str.maketrans("", "", _string.punctuation)
+                _ws = _re.compile(r"\s+")
+
+                def _fallback(t: str) -> str:
+                    return _ws.sub(
+                        " ", (t or "").lower().translate(_punct)).strip()
+
+                _normalize_text_fn = _fallback
+    return _normalize_text_fn(text or "")
+
+
+def _story_key(packet) -> str:
+    """Stable story identity for first-break recording.
+
+    ``creator_handle`` + normalized text (first 160 chars); the packet_id
+    when the text is empty. Works on AssetPacket objects and on stored
+    dict rows (the backfill reads raw JSONL rows). The platform is
+    deliberately NOT part of the key: the same story carried by a second
+    surface must map to the same key, so only its first carrier earns
+    the break (task 45: one entry per traced story).
+    """
+    if isinstance(packet, dict):
+        creator = packet.get("creator_handle") or ""
+        text = packet.get("text") or ""
+        packet_id = packet.get("packet_id") or ""
+    else:
+        creator = getattr(packet, "creator_handle", "") or ""
+        text = getattr(packet, "text", "") or ""
+        packet_id = getattr(packet, "packet_id", "") or ""
+    creator = creator.strip().lstrip("@").lower()
+    norm = _normalize_text(text)
+    if norm:
+        return f"{creator}|{norm[:_STORY_KEY_TEXT_MAX]}"
+    return f"id:{packet_id}"
+
+
+def _parseable_ts(value) -> bool:
+    """True when `value` parses as ISO-8601 (the backfill only keeps
+    entries it can place in time, so the 7-day attention window stays
+    honest)."""
+    if not value or not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _origin_trace_fns():
+    """(record_first_break, load_ledger, save_ledger) from s05, or local
+    equivalents with identical semantics when s05 is not importable
+    (same pattern as apply_attention's slices-dir fallback)."""
+    try:
+        from s05_spillover.origin_trace import (
+            load_ledger, record_first_break, save_ledger)
+        return record_first_break, load_ledger, save_ledger
+    except ImportError:
+        slices_dir = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        if slices_dir not in sys.path:
+            sys.path.insert(0, slices_dir)
+        try:
+            from s05_spillover.origin_trace import (
+                load_ledger, record_first_break, save_ledger)
+            return record_first_break, load_ledger, save_ledger
+        except ImportError:
+            pass
+
+    def _local_record(ledger, platform, story_id, at):
+        entry = {"platform": platform, "story_id": story_id, "at": at}
+        if entry in ledger:
+            return ledger
+        return ledger + [entry]
+
+    def _local_load(path):
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def _local_save(path, ledger):
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, ensure_ascii=False, indent=2)
+
+    return _local_record, _local_load, _local_save
+
+
 @dataclass
 class SweepReport:
     started_at: str
@@ -182,6 +329,13 @@ class SweepReport:
     # Task 35: spike re-prioritisations applied mid-pass, each a dict
     # {surface, handle, fan_out, new_order}.
     spike_reprioritisations: list = field(default_factory=list)
+    # Task 48: first-break ledger entries recorded this pass, entries
+    # backfilled from store history, and the attention status after
+    # apply_attention ran at the end of the pass ("applied" or
+    # "failed: ..."). Attention never fails the sweep.
+    first_breaks_recorded: int = 0
+    first_breaks_backfilled: int = 0
+    attention_status: str = ""
 
     @property
     def failed_surfaces(self) -> list[str]:
@@ -293,6 +447,88 @@ class SweepRunner:
         save_attention(os.path.join(self.base, "attention.json"),
                        attention_map)
         return attention_map
+
+    def _load_first_break_ledger(self) -> list[dict]:
+        """Load <base>/first_breaks.json (task-45 ledger); [] when
+        missing or malformed."""
+        _, load_ledger, _ = _origin_trace_fns()
+        return load_ledger(os.path.join(
+            self.base, FIRST_BREAK_LEDGER_FILENAME))
+
+    def _save_first_break_ledger(self, ledger: list[dict]) -> None:
+        _, _, save_ledger = _origin_trace_fns()
+        save_ledger(os.path.join(self.base, FIRST_BREAK_LEDGER_FILENAME),
+                    ledger)
+
+    def _append_first_break(self, ledger: list[dict], platform: str,
+                            story_id: str, at: str) -> None:
+        """Append one entry via task-45 record_first_break (in place;
+        exact-duplicate entries are ignored by it)."""
+        record_first_break, _, _ = _origin_trace_fns()
+        updated = record_first_break(ledger, platform, story_id, at)
+        if updated is not ledger:
+            ledger[:] = updated
+
+    def _backfill_first_breaks(self, ledger: list[dict],
+                               store_rows: list[dict]) -> int:
+        """Merge history into the ledger: earliest packet per story key.
+
+        One entry per story, platform/at from the earliest stored packet
+        (captured_at — real history time, so the 7-day attention window
+        ages old breaks out on its own). Keys already in the ledger are
+        untouched (first-wins), so this is a no-op after the first wired
+        run. Rows without a parseable captured_at are skipped: an entry
+        that cannot be placed in time would pollute the window.
+        Returns the number of entries added.
+        """
+        known = {e.get("story_id") for e in ledger if isinstance(e, dict)}
+        earliest: dict[str, dict] = {}
+        for row in store_rows:
+            if not isinstance(row, dict):
+                continue
+            if (row.get("kind") or "") == "comment":
+                continue
+            key = _story_key(row)
+            if key in known:
+                continue
+            at = (row.get("captured_at") or "").strip()
+            if not _parseable_ts(at):
+                continue
+            prev = earliest.get(key)
+            if prev is None or at < prev["at"]:
+                earliest[key] = {"platform": row.get("platform") or "",
+                                 "story_id": key, "at": at}
+        added = 0
+        for key in sorted(earliest):
+            entry = earliest[key]
+            self._append_first_break(ledger, entry["platform"],
+                                     entry["story_id"], entry["at"])
+            added += 1
+        return added
+
+    def _record_first_breaks(self, accepted_now, ledger: list[dict],
+                             seen_keys: set, now: str) -> int:
+        """Record first-breaks for newly accepted primary packets.
+
+        A packet breaks a story when its story key has never been seen
+        in the store: the surface carrying it first earns the break, at
+        the sweep time. Comments never break stories (they ride on a
+        parent packet's story). First-wins: a key already seen — in this
+        pass or any earlier run — records nothing, so a surface carrying
+        a story second earns no credit for it. Returns entries added.
+        """
+        recorded = 0
+        for packet in accepted_now or []:
+            if (getattr(packet, "kind", "") or "") == "comment":
+                continue
+            key = _story_key(packet)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            self._append_first_break(
+                ledger, getattr(packet, "platform", "") or "", key, now)
+            recorded += 1
+        return recorded
 
     def _surface_cap(self, surface: str) -> int:
         """Per-surface item cap, scaled by the surface's budget share.
@@ -723,8 +959,22 @@ class SweepRunner:
                            search_terms=list(search_terms))
         # Defect 1 fix (tasks 13/18): a repeat pass must never re-store a
         # packet already in the store. Load known ids once, skip matches.
-        seen_ids = {r.get("packet_id") for r in self._packets.read_all()
+        _store_rows = self._packets.read_all()
+        seen_ids = {r.get("packet_id") for r in _store_rows
                     if r.get("packet_id")}
+        # Task 48: load the first-break ledger, seed the seen-story set
+        # from the store, and backfill breaks from history (earliest
+        # packet per story key) so attention reflects real history from
+        # the first wired run instead of starting from zero.
+        ledger = self._load_first_break_ledger()
+        seen_keys = set()
+        for _row in _store_rows:
+            if isinstance(_row, dict) and (_row.get("kind") or "") != "comment":
+                seen_keys.add(_story_key(_row))
+        seen_keys |= {e.get("story_id") for e in ledger
+                      if isinstance(e, dict) and e.get("story_id")}
+        report.first_breaks_backfilled = self._backfill_first_breaks(
+            ledger, _store_rows)
         seen_sources: set[tuple] = set()
         total = 0
         accepted_packets = []
@@ -779,6 +1029,10 @@ class SweepRunner:
                 packets, self._surface_cap(surface), report, seen_ids,
                 total, now)
             accepted_packets.extend(accepted_now)
+            # Task 48: newly accepted packets may break stories — record
+            # first-breaks for any story key this sweep sees first.
+            report.first_breaks_recorded += self._record_first_breaks(
+                accepted_now, ledger, seen_keys, now)
             report.outcomes.append(SurfaceOutcome(
                 surface=surface, status="ok", packets=accepted,
                 reason=fallback_note,
@@ -798,5 +1052,20 @@ class SweepRunner:
         # interval that was in force for its surface during this run.
         for outcome in report.outcomes:
             outcome.poll_interval_min = self.poll_interval_min(outcome.surface)
+        # Task 48: persist the ledger when it changed and recompute the
+        # attention map from it — after every sweep, so the 7-day window
+        # decays even when nothing new broke. The outcomes above keep
+        # the intervals that were in force during THIS run; the new map
+        # applies from the NEXT run. Attention never fails the sweep:
+        # a failure is recorded on the report, not raised.
+        try:
+            if (report.first_breaks_recorded
+                    or report.first_breaks_backfilled):
+                self._save_first_break_ledger(ledger)
+            self.apply_attention(ledger)
+            report.attention_status = "applied"
+        except Exception as exc:  # noqa: BLE001 — attention is advisory
+            report.attention_status = (
+                f"failed: {type(exc).__name__}: {exc}")
         report.finished_at = utcnow()
         return report

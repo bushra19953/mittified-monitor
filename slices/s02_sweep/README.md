@@ -1,8 +1,8 @@
 # Slice s02_sweep — tasks 11–20 (report)
 
-**Tests: 130 passed** (`python -m pytest slices/s02_sweep/tests/ -q`,
-Python 3.12, pytest 9.2.0 — includes 11 new `test_fxtwitter.py` tests
-and 15 new `test_tiktok.py` tests).
+**Tests: 308 passed** (`python -m pytest slices/s02_sweep/tests/ -q`,
+Python 3.12, pytest 9.2.0 — includes 37 new session-plumbing tests:
+26 in `test_sessions.py` + 11 in `test_stories.py`, 2026-12-06).
 No network in any test; fixtures only, fake
 handles (`creator_alpha` / `creator_beta` / `creator_gamma`), no real
 handles or phones anywhere. No core files edited (parent had already
@@ -13,6 +13,7 @@ created the `__init__.py` files). No commit/push; nothing sent.
 | Module | SOP task | What it does |
 |---|---|---|
 | `cookies.py` | 11 | `ReadOnlyCookieJar` over a dedicated Playwright `storage_state.json`. No write methods exist. Only `.json` storage-state files load — a live browser SQLite `Cookies` store is refused by format, so the sweep can never touch real logins. `verify_unchanged()` re-hashes the source file to prove read-only use. |
+| `sessions.py` | 11 / 45, 52 | IG/FB stories logged-in session plumbing (Bushra's pick, 2026-12-06): isolated read-only `storage_state.json` under `<data dir>/sessions/` (config `[sessions] storage_state`), loaded only when present, anonymous otherwise. `SessionState` (read-only, `verify_unchanged()`), `SessionBrowser` (Playwright, lazy import, goto+content only, halts + closes context on first 429/captcha, no retry), `apply_session_cookies_to_loader` (instaloader jar transfer). No login, no account creation, no writes anywhere. TikTok stories untouched (login-free). |
 | `fallback.py` | 12 | `FallbackResolver`: rate-cap / captcha / blank / layout-break → next configured public mirror, else bookmark queue. Login wall → always bookmark + drop, never bypass, even when a mirror exists. `BookmarkQueue` is append-only JSONL (resolutions are appended records). |
 | `sweep.py` | 13 | `SweepRunner`: one bounded pass over the six surfaces in fixed order, per-surface try/except (surface independence), item cap + wall-clock budget, duplicate-surface dedupe. Every packet is attribution-tagged, snapshotted, and appended to `packets.jsonl`; unattributed packets go to `blocked.jsonl` and are counted, never stored. Ships `RecordedSampleAdapter` (fixture playback). |
 | `rss.py` | 13 | `RssAdapter`: stdlib-urllib public RSS/Atom reader (e.g. YouTube channel feeds). Injectable opener + sleep so tests run offline; enforces ≥2s per-host pacing. |
@@ -38,11 +39,16 @@ fake content only).
   resolver + bookmark queue, snapshots, retention pruning, scheduler,
   handle pruner, raw backup store, sweep runner, RSS adapter.
 - **Stubbed / out of scope for this slice**: live browser-session
-  (Playwright) adapters — that is s01's collector domain; this
-  slice's runner accepts any adapter implementing the
-  `SurfaceAdapter` protocol, and the per-surface HTTP adapters live
-  in their own modules (`facebook.py`, `instagram.py`, `tiktok.py`,
-  `fxtwitter.py`, `reddit_arctic.py`). The `news` surface likewise
+  (Playwright) adapters — that is s01's collector domain, except for
+  the IG/FB *stories* session plumbing in `sessions.py` + `stories.py`
+  (Bushra's pick, 2026-12-06): path resolution, read-only load, and
+  halt-on-captcha/429 are built and tested with fakes, but the real
+  `storage_state.json` still needs a human one-time login on a
+  dedicated account, and the story adapters are NOT wired into the
+  sweep until that file exists. This slice's runner accepts any
+  adapter implementing the `SurfaceAdapter` protocol, and the
+  per-surface HTTP adapters live in their own modules (`facebook.py`,
+  `instagram.py`, `tiktok.py`, `fxtwitter.py`, `reddit_arctic.py`). The `news` surface likewise
   has no live adapter yet — `RssAdapter` covers any RSS/Atom feed,
   including news desks, once configured.
 - **TikTok is WIRED (2026-12-06, this slice)**: `TikTokAdapter` reads

@@ -2,6 +2,7 @@
 
 import pytest
 
+from mittified_monitor.core.models import AssetPacket
 from s05_spillover.tests.helpers import ROSTER, load_packets
 from s05_spillover.tiktok_triangulation import (
     detect_tiktok_origin,
@@ -206,6 +207,78 @@ def test_triangulate_picks_up_metrics_less_shorts_url():
     )
     assert result.verdict == "weak"
     assert result.corroborations[0]["platform"] == "youtube_shorts"
+
+
+def test_triangulate_picks_up_untagged_instagram_p_post():
+    # Task 43 (second-brain decision 2026-12-06): the live IG collector
+    # surfaces cross-posts as /p/ feed posts with no repost tag (live
+    # case: Ducky "Reverse" https://www.instagram.com/p/DYRQUCdIOG3/).
+    # The /p/ URL alone must count as an instagram_reels corroboration.
+    packets = [p for p in load_packets("tiktok_origin_packets.json")
+               if p.packet_id == "pkt-tt-igpost-001"]
+    result = triangulate(
+        event_id="evt-url-igpost",
+        event_text="Rival Gamma live Q&A",
+        event_entities=["Rival Gamma"],
+        event_at="2026-12-05T09:00:00+00:00",
+        packets=packets,
+    )
+    assert result.verdict == "weak"
+    assert result.coverage == pytest.approx(1 / 3, abs=0.001)
+    assert result.corroborations[0]["platform"] == "instagram_reels"
+    assert result.corroborations[0]["url"] == "https://instagram.example.com/p/tt1"
+
+
+def test_triangulate_matches_entity_in_creator_handle_only():
+    # Live case shape: an Instagram /p/ post whose caption names nobody
+    # ("Reverse") while the entity lives only in the poster's handle.
+    # Text-only _matches missed it; the handle path must corroborate.
+    # Fictional handle in the existing fixture style ("creator_alpha").
+    packet = AssetPacket(
+        packet_id="pkt-tt-ighandle-001",
+        source_url="https://instagram.example.com/p/handle1",
+        captured_at="2026-12-05T09:00:00+00:00",
+        creator_handle="@Creator_Alpha",
+        platform="instagram",
+        kind="post",
+        text="Reverse",
+    )
+    result = triangulate(
+        event_id="evt-handle-only",
+        event_text="Reverse",
+        event_entities=["Creator Alpha"],
+        event_at="2026-12-05T09:00:00+00:00",
+        packets=[packet],
+    )
+    assert result.verdict == "weak"
+    assert result.coverage == pytest.approx(1 / 3, abs=0.001)
+    assert result.corroborations[0]["platform"] == "instagram_reels"
+    assert result.corroborations[0]["url"] == \
+        "https://instagram.example.com/p/handle1"
+
+
+def test_triangulate_handle_path_does_not_match_unrelated_entity():
+    # Same handle-only post, but the event entity is someone else:
+    # the handle must not corroborate it.
+    packet = AssetPacket(
+        packet_id="pkt-tt-ighandle-001",
+        source_url="https://instagram.example.com/p/handle1",
+        captured_at="2026-12-05T09:00:00+00:00",
+        creator_handle="@Creator_Alpha",
+        platform="instagram",
+        kind="post",
+        text="Reverse",
+    )
+    result = triangulate(
+        event_id="evt-handle-other",
+        event_text="Reverse",
+        event_entities=["Rival Gamma"],
+        event_at="2026-12-05T09:00:00+00:00",
+        packets=[packet],
+    )
+    assert result.verdict == "unconfirmed"
+    assert result.coverage == 0.0
+    assert result.corroborations == []
 
 
 def test_tiktok_spillover_short_plus_news():

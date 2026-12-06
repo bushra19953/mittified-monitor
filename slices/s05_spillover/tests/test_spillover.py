@@ -1,7 +1,81 @@
 """Tests for task 44 — cross-habitat spillover detection."""
 
+from mittified_monitor.core.models import AssetPacket
+
 from s05_spillover.tests.helpers import ROSTER, load_packets
 from s05_spillover.spillover import detect_spillover, is_spillover
+
+
+def _packet(packet_id, platform, published, captured="2026-12-06T01:31:25+00:00"):
+    return AssetPacket(
+        packet_id=packet_id,
+        source_url=f"https://example.invalid/{packet_id}",
+        captured_at=captured,
+        creator_handle="creator_alpha",
+        platform=platform,
+        kind="post",
+        text="Creator Alpha vs Rival Gamma breakdown",
+        metrics={"published": published} if published else {},
+    )
+
+
+def test_months_apart_same_entity_is_not_one_burst():
+    # All four captured in the same sweep, published months apart on the
+    # same two surfaces: the capture clock flattened this into one burst;
+    # the publish clock must split it into two flare-ups.
+    packets = [
+        _packet("fb-jan", "facebook", "2026-01-05T08:00:00+00:00"),
+        _packet("yt-jan", "youtube", "2026-01-05T10:00:00+00:00"),
+        _packet("fb-sep", "facebook", "2026-09-09T08:00:00+00:00"),
+        _packet("yt-sep", "youtube", "2026-09-09T11:00:00+00:00"),
+    ]
+    events = detect_spillover(packets, ROSTER)
+    assert len(events) == 2
+    assert [len(e.packet_ids) for e in events] == [2, 2]
+    assert events[0].first_seen_at == "2026-01-05T08:00:00+00:00"
+    assert events[0].last_seen_at == "2026-01-05T10:00:00+00:00"
+    assert events[1].first_seen_at == "2026-09-09T08:00:00+00:00"
+    assert events[1].origin_platform == "facebook"
+
+
+def test_same_day_burst_detects_on_publish_clock_despite_capture_gap():
+    # Genuine same-day burst, captured days apart (backfill): published
+    # within hours on two surfaces must still spill.
+    packets = [
+        _packet("fb-1", "facebook", "2026-12-05T08:00:00+00:00",
+                captured="2026-12-06T01:31:25+00:00"),
+        _packet("yt-1", "youtube", "2026-12-05T14:00:00+00:00",
+                captured="2026-12-06T04:38:24+00:00"),
+    ]
+    events = detect_spillover(packets, ROSTER)
+    assert len(events) == 1
+    assert events[0].packet_ids == ["fb-1", "yt-1"]
+    assert events[0].first_seen_at == "2026-12-05T08:00:00+00:00"
+    assert events[0].last_seen_at == "2026-12-05T14:00:00+00:00"
+
+
+def test_capture_time_is_fallback_without_published_date():
+    # No published date anywhere: capture time stands in, as before.
+    packets = [
+        _packet("fb-1", "facebook", None, captured="2026-12-05T08:00:00+00:00"),
+        _packet("yt-1", "youtube", None, captured="2026-12-05T09:00:00+00:00"),
+    ]
+    events = detect_spillover(packets, ROSTER)
+    assert len(events) == 1
+    assert events[0].first_seen_at == "2026-12-05T08:00:00+00:00"
+
+
+def test_undated_packet_is_excluded_not_guessed():
+    # No published date and an unparseable capture time: the packet has
+    # no clock at all, so it cannot join a burst (and must not crash).
+    bad = _packet("fb-bad", "facebook", None, captured="not-a-date")
+    good = [
+        _packet("fb-1", "facebook", "2026-12-05T08:00:00+00:00"),
+        _packet("yt-1", "youtube", "2026-12-05T09:00:00+00:00"),
+    ]
+    events = detect_spillover([bad] + good, ROSTER)
+    assert len(events) == 1
+    assert events[0].packet_ids == ["fb-1", "yt-1"]
 
 
 def test_spillover_detected_across_five_surfaces():

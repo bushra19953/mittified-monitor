@@ -24,9 +24,11 @@ Two detector layers sit on top of the event-level ``triangulate``:
   caught the moment it lands elsewhere.
 
 Surface detection reads the metrics tag first and falls back to the
-packet's own URL (``/shorts/``, ``/reel/``): the live YouTube RSS
+packet's own URL (``/shorts/``, ``/reel/``, ``/p/``): the live YouTube RSS
 collector (s02) never sets ``metrics.short``, so without the URL
-fallback every real Short would be invisible to triangulation.
+fallback every real Short would be invisible to triangulation, and the
+live Instagram collector likewise surfaces cross-posts as ``/p/`` feed
+posts with no ``repost`` tag.
 """
 
 from __future__ import annotations
@@ -90,6 +92,16 @@ def _surface_of(packet: AssetPacket) -> str | None:
 
     Metrics tag first (collector-owned); URL path as fallback, because
     the live RSS collector does not tag Shorts/Reels in metrics.
+    Instagram counts on ``/reel/`` AND ``/p/`` URLs: the live IG
+    collector surfaces the creator's own cross-posts as ``/p/`` feed
+    posts (e.g. Ducky "Reverse", https://www.instagram.com/p/DYRQUCdIOG3/,
+    no ``repost`` tag), and a ``/p/`` post is the same cross-post
+    target as a Reel for triangulation — the shared-entity / Jaccard
+    match and the 48h window in ``triangulate`` still gate it, so an
+    unrelated ``/p/`` post cannot corroborate an event it does not
+    match. Surface label stays ``instagram_reels`` (the SOP's one
+    Instagram triangulation surface); only the URL shapes that map
+    onto it widened.
     """
     metrics = packet.metrics or {}
     url = (packet.source_url or "").lower()
@@ -98,7 +110,7 @@ def _surface_of(packet: AssetPacket) -> str | None:
     ):
         return "youtube_shorts"
     if packet.platform == "instagram" and (
-        metrics.get("repost") or "/reel/" in url
+        metrics.get("repost") or "/reel/" in url or "/p/" in url
     ):
         return "instagram_reels"
     if packet.platform == "x" and metrics.get("clip_account"):
@@ -274,10 +286,26 @@ def enqueue_tiktok_urls(packets: list[AssetPacket], queue, now: str | None = Non
 
 def _matches(packet: AssetPacket, event_text: str, entities: list[str],
              min_jaccard: float) -> tuple[bool, float]:
-    """True when the packet plausibly republishes the same event."""
+    """True when the packet plausibly republishes the same event.
+
+    Entity path is text first, then creator_handle: a repost caption
+    often names nobody (e.g. an Instagram /p/ post whose text is just
+    "Reverse @fourpakistan_") while the entity lives only in the
+    poster's handle. Handles are spaceless tokens, so the entity is
+    compared both as-is and space-compacted ("Creator Alpha" matches
+    "@creator_alpha"); both comparisons use the same normalisation
+    (``normalize_text``) as the text check. Text matching is unchanged.
+    """
     if entities:
         n_text = normalize_text(packet.text)
-        shared = [e for e in entities if normalize_text(e) in n_text]
+        n_handle = normalize_text(packet.creator_handle or "")
+        n_handle_compact = n_handle.replace(" ", "")
+        shared = [
+            e for e in entities
+            if normalize_text(e) in n_text
+            or normalize_text(e) in n_handle
+            or normalize_text(e).replace(" ", "") in n_handle_compact
+        ]
         if shared:
             return True, jaccard(packet.text, event_text)
         return False, 0.0

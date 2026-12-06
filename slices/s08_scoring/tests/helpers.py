@@ -29,5 +29,10 @@ def clip(pid, handle="creator_alpha", url="https://example.invalid/clip1", at="2
     return packet(pid, handle=handle, platform="youtube", kind="clip", text=text, url=url, at=at)
 
 
+def reel(pid, handle="creator_alpha", url="https://example.invalid/reel1", at="2026-12-01T10:00:00+00:00", text=""):
+    """Short-form video receipt (FIX 1): a reel counts exactly like a clip."""
+    return packet(pid, handle=handle, platform="facebook", kind="reel", text=text, url=url, at=at)
+
+
 def rumor_post(pid, handle="creator_alpha", at="2026-12-01T10:00:00+00:00", text="heard something happened"):
     return packet(pid, handle=handle, platform="x", kind="post", text=text, at=at)

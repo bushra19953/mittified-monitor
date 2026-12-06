@@ -2,15 +2,22 @@
 
 A lead is ready-to-cut only when it is actionable without further hunting:
 it has a primary receipt (earliest receipt URL), is not blocked or
-quarantined, carries no missing-evidence flags, has a positive score, and
-its signal-to-noise ratio is >= 1 (more verified receipts than rumor).
-Everything else is reported back with the reason it was excluded, so the
-queue stays fast and ruthless instead of an endless stream of chatter.
+quarantined, carries no *blocking* missing-evidence flags, has a positive
+score, and its signal-to-noise ratio is >= 1 (more verified receipts than
+rumor). Everything else is reported back with the reason it was excluded,
+so the queue stays fast and ruthless instead of an endless stream of
+chatter.
+
+DECISION 1 (Bushra, 2026-12-06): a news report counts as evidence, so a
+missing primary video does NOT block a lead that carries a news report
+(see ``s08_scoring.evidence.blocking_missing_evidence``). A missing
+screenshot still blocks — the decision waives primary_video only.
 """
 
 from __future__ import annotations
 
 from mittified_monitor.core.models import Lead
+from s08_scoring.evidence import blocking_missing_evidence
 
 from .badges import badge_level
 
@@ -28,8 +35,9 @@ def not_ready_reason(lead: Lead) -> str:
         return f"already {lead.status}"
     if not lead.earliest_receipt_url:
         return "no primary receipt"
-    if lead.missing_evidence:
-        return "missing evidence: " + ", ".join(lead.missing_evidence)
+    blocking = blocking_missing_evidence(lead.missing_evidence)
+    if blocking:
+        return "missing evidence: " + ", ".join(blocking)
     if lead.score <= 0:
         return "score not positive"
     if lead.signal_to_noise < MIN_SNR:

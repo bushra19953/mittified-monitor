@@ -20,6 +20,9 @@ No network, no AI: dumb arithmetic only — smart reading is Gemini Web's job.
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -349,6 +352,48 @@ def _latest_rows(store: JsonlStore, key: str) -> dict[str, dict]:
     return rows
 
 
+def _upsert_lead_rows(base: str, updated: dict[str, dict]) -> int:
+    """UPSERT scored leads into ``leads.jsonl`` keyed by ``lead_id`` (FIX 6).
+
+    The core store is append-only by design (PARENT-OWNED, never edited),
+    so a re-score used to append a second row per lead — the live store
+    grew to 1,003 rows for 914 unique leads. This helper rewrites the
+    file instead: one row per lead_id, latest row wins, updated rows
+    substituted in place, first-seen order preserved, leads the stage
+    did not score (quarantined / blocked) kept as their latest row.
+    Rows without a lead_id are dropped (they are unkeyable and the
+    stage's own reader already ignores them).
+    The rewrite is atomic (temp file in the same directory + os.replace),
+    so a crash mid-write never leaves a torn leads file. Returns the
+    row count written.
+    """
+    store = JsonlStore("leads", base=base)
+    ordered: dict[str, dict] = {}
+    for record in store.read_all():
+        if not isinstance(record, dict):
+            continue
+        row_key = record.get("lead_id")
+        if row_key:
+            ordered[str(row_key)] = record
+    for lead_id, row in updated.items():
+        ordered[str(lead_id)] = row
+    fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(store.path), prefix="leads.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for row in ordered.values():
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, store.path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return len(ordered)
+
+
 def _lead_id_for_cluster_id(cluster_id: str) -> str:
     """Lead id the gates stage writes for a cluster id (FIX 7).
 
@@ -528,9 +573,11 @@ def run_scoring_stage(
     :func:`_resolve_lead_packets`) from ``base`` (default
     ``mittified_monitor.core`` ``data_dir()``), scores each lead that is not quarantined/blocked
     with :func:`apply_to_lead`, stamps its task-80 missing-evidence
-    flags, and appends the updated Lead row back to ``leads.jsonl``
-    (append-only store: appending an updated row is the established
-    pattern). Leads needing human reading — missing evidence, poor
+    flags, and UPSERTS the updated Lead row back into ``leads.jsonl``
+    keyed by ``lead_id`` (:func:`_upsert_lead_rows`, FIX 6) — a re-score
+    updates the existing row instead of appending a duplicate, and a
+    run over a store that already holds duplicates collapses them to
+    one row per lead. Leads needing human reading — missing evidence, poor
     SNR, or no packets — are exported as <= 5-item Gemini Web batches
     (``gemini_batch.build_batches`` / ``write_batch``) under
     ``<base>/gemini_batches/``. The export says what a human should
@@ -551,11 +598,12 @@ def run_scoring_stage(
     recording a finding stops the re-export.
 
     Safe to re-run: scoring is deterministic from the packets, so a
-    second run appends rows with identical score fields, and the
-    missing-evidence flags are deduped by :func:`flag_missing_evidence`.
-    Bookmark batch files are overwritten deterministically (same
-    batch ids), so a re-run before any finding is recorded re-exports
-    the same open bookmarks instead of duplicating them.
+    second run upserts rows with identical score fields and the row
+    count does not grow; the missing-evidence flags are deduped by
+    :func:`flag_missing_evidence`. Bookmark batch files are overwritten
+    deterministically (same batch ids), so a re-run before any finding
+    is recorded re-exports the same open bookmarks instead of
+    duplicating them.
 
     Returns a summary dict with ``leads_scored``,
     ``leads_skipped_quarantined``, ``avg_score``, ``gemini_batch_items``
@@ -577,12 +625,12 @@ def run_scoring_stage(
 
     cluster_packets = _resolve_lead_packets(base)
 
-    lead_store = JsonlStore("leads", base=base)
     leads_scored = 0
     leads_skipped_quarantined = 0
     leads_with_no_packets = 0
     scores: list[float] = []
     reading_items: list[dict] = []
+    updated: dict[str, dict] = {}
 
     for lead_id in sorted(lead_rows):
         try:
@@ -598,7 +646,7 @@ def run_scoring_stage(
         friction = friction_by_lead.get(lead.lead_id)
         apply_to_lead(lead, packets, friction)
         flag_missing_evidence(lead, packets)
-        lead_store.append(to_dict(lead))
+        updated[lead.lead_id] = to_dict(lead)
         leads_scored += 1
         scores.append(lead.score)
         reason = _needs_human_reading(lead, packets)
@@ -610,6 +658,10 @@ def run_scoring_stage(
                     source_url=lead.earliest_receipt_url or "",
                 )
             )
+
+    # FIX 6: one atomic UPSERT after the loop — never append-per-lead.
+    # A crash mid-loop now writes nothing instead of a half-scored file.
+    _upsert_lead_rows(base, updated)
 
     avg_score = round(sum(scores) / len(scores), 3) if scores else 0.0
     batch_files: list[str] = []
