@@ -1,0 +1,40 @@
+{
+  "name": "Rising creators 2023-2025 (FIXTURE)",
+  "note": "SYNTHETIC stand-in IDs only. The real rising-creator list is NOT in this workspace; do not treat these as real benchmark data.",
+  "ground_truth_ids": [
+    "fixture_rising_01",
+    "fixture_rising_02",
+    "fixture_rising_03",
+    "fixture_rising_04",
+    "fixture_rising_05",
+    "fixture_rising_06",
+    "fixture_rising_07",
+    "fixture_rising_08",
+    "fixture_rising_09",
+    "fixture_rising_10",
+    "fixture_rising_11",
+    "fixture_rising_12",
+    "fixture_rising_13",
+    "fixture_rising_14",
+    "fixture_rising_15",
+    "fixture_rising_16",
+    "fixture_rising_17",
+    "fixture_rising_18",
+    "fixture_rising_19",
+    "fixture_rising_20",
+    "fixture_rising_21",
+    "fixture_rising_22",
+    "fixture_rising_23",
+    "fixture_rising_24"
+  ],
+  "distractor_ids": [
+    "fixture_rising_distractor_01",
+    "fixture_rising_distractor_02",
+    "fixture_rising_distractor_03",
+    "fixture_rising_distractor_04",
+    "fixture_rising_distractor_05",
+    "fixture_rising_distractor_06",
+    "fixture_rising_distractor_07",
+    "fixture_rising_distractor_08"
+  ]
+}

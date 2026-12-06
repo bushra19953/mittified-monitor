@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fixture: RSS 2.0 podcast feed. Fictional show/handles only, no network.
+     Mirrors the real shape of an Anchor/Spotify podcast feed: items carry
+     <dc:creator> and <itunes:duration>, never a plain <author>. -->
+<rss version="2.0"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Creator Alpha Podcast</title>
+    <link>https://www.example.com/podcasts/creator-alpha</link>
+    <author>Creator Alpha Podcast</author>
+    <itunes:author>Creator Alpha Podcast</itunes:author>
+    <item>
+      <title>Creator Alpha revealed that Rival Gamma copied his format</title>
+      <link>https://www.example.com/podcasts/creator-alpha/ep1</link>
+      <guid>aaaaaaaa-1111-2222-3333-444444444444</guid>
+      <dc:creator>creator_alpha</dc:creator>
+      <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>01:05:00</itunes:duration>
+    </item>
+    <item>
+      <title>Creator Alpha answers listener mail</title>
+      <link>https://www.example.com/podcasts/creator-alpha/ep2</link>
+      <guid>bbbbbbbb-1111-2222-3333-444444444444</guid>
+      <dc:creator>creator_alpha</dc:creator>
+      <pubDate>Mon, 24 Nov 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>00:08:30</itunes:duration>
+    </item>
+    <item>
+      <!-- No author of any kind: falls back to the channel author. -->
+      <title>Creator Alpha on the year in clips</title>
+      <link>https://www.example.com/podcasts/creator-alpha/ep3</link>
+      <guid>cccccccc-1111-2222-3333-444444444444</guid>
+      <pubDate>Mon, 17 Nov 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>45:00</itunes:duration>
+    </item>
+    <item>
+      <title></title>
+      <link>https://www.example.com/podcasts/creator-alpha/ep4</link>
+      <guid>dddddddd-1111-2222-3333-444444444444</guid>
+      <dc:creator>creator_alpha</dc:creator>
+      <pubDate>Mon, 10 Nov 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>01:00:00</itunes:duration>
+    </item>
+    <item>
+      <!-- No <link> (Buzzsprout shape): enclosure audio URL is the source. -->
+      <title>Creator Alpha reads listener stories</title>
+      <guid>eeeeeeee-1111-2222-3333-444444444444</guid>
+      <enclosure url="https://www.example.com/audio/ep5.mp3" length="12345" type="audio/mpeg"/>
+      <dc:creator>creator_alpha</dc:creator>
+      <pubDate>Mon, 03 Nov 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>643</itunes:duration>
+    </item>
+  </channel>
+</rss>

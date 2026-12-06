@@ -1,0 +1,1 @@
+{"cookies":[{"domain":".example.com","expires":-1,"httpOnly":true,"name":"session_read","path":"/","secure":false,"value":"fixture-token-alpha"},{"domain":"www.example.com","expires":1893456000,"httpOnly":false,"name":"prefs","path":"/watch","secure":true,"value":"lang-en"}],"origins":[]}

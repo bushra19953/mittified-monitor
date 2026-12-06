@@ -1,0 +1,376 @@
+"""Tests: run_scoring_stage (pipeline stage 4).
+
+Fixture-only: fictional leads/packets/clusters in a tmp data dir. No
+network, no real handles, no real personal data.
+"""
+
+import json
+import os
+
+from mittified_monitor.core.models import Cluster, Lead, to_dict
+from mittified_monitor.core.store import JsonlStore
+
+from s02_sweep.fallback import BookmarkQueue
+from s08_scoring.scoring import run_scoring_stage
+from tests.helpers import clip, packet, rumor_post
+
+
+def _seed(base, leads, packets, clusters=()):
+    for p in packets:
+        JsonlStore("packets", base=base).append(to_dict(p))
+    for c in clusters:
+        JsonlStore("clusters", base=base).append(to_dict(c))
+    for lead in leads:
+        JsonlStore("leads", base=base).append(to_dict(lead))
+
+
+def _latest_leads(base):
+    latest = {}
+    for row in JsonlStore("leads", base=base).read_all():
+        latest[row["lead_id"]] = row
+    return latest
+
+
+def _read_batch_files(result):
+    out = []
+    for path in result["gemini_batch_files"]:
+        with open(path, encoding="utf-8") as f:
+            out.append(f.read())
+    return out
+
+
+def test_scores_leads_via_cluster_linkage_and_appends_rows(tmp_path):
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        clip("c2", url="https://example.invalid/c2"),
+        rumor_post("r1"),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "c2", "r1"])]
+    leads = [Lead(lead_id="lead-1", title="Fictional story", entities=["creator_alpha"])]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["leads_skipped_quarantined"] == 0
+    # receipts 2 / rumors 1 -> snr 2.0, score 2.0
+    assert result["avg_score"] == 2.0
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["score"] == 2.0
+    assert latest["lead-1"]["signal_to_noise"] == 2.0
+    # append-only: the original row plus the scored row both exist
+    assert len(JsonlStore("leads", base=base).read_all()) == 2
+
+
+def test_skips_quarantined_and_blocked_leads(tmp_path):
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1")]
+    clusters = [
+        Cluster(cluster_id="lead-ok", packet_ids=["c1"]),
+        Cluster(cluster_id="lead-q", packet_ids=["c1"]),
+        Cluster(cluster_id="lead-b", packet_ids=["c1"]),
+    ]
+    leads = [
+        Lead(lead_id="lead-ok", title="ok"),
+        Lead(lead_id="lead-q", title="q", status="quarantined",
+             blocked_reason="no_primary_receipt_quarantine"),
+        Lead(lead_id="lead-b", title="b",
+             blocked_reason="khabri_already_published_no_gap"),
+    ]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["leads_skipped_quarantined"] == 2
+    latest = _latest_leads(base)
+    # skipped leads were NOT re-appended: still only their original rows
+    assert latest["lead-q"]["score"] == 0.0
+    assert latest["lead-b"]["score"] == 0.0
+    assert len(JsonlStore("leads", base=base).read_all()) == 4  # 3 + 1 scored
+
+
+def test_latest_row_per_lead_wins(tmp_path):
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1"])]
+    leads = [
+        Lead(lead_id="lead-1", title="old title", score=9.9),
+        Lead(lead_id="lead-1", title="new title", score=0.0),
+    ]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+    assert result["leads_scored"] == 1
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["title"] == "new title"
+    assert latest["lead-1"]["score"] == 1.0  # rescored from packets, not 9.9
+
+
+def test_low_snr_and_missing_evidence_land_in_gemini_batch(tmp_path):
+    base = str(tmp_path)
+    # Rumor-only lead: snr 0, missing every receipt type.
+    packets = [rumor_post("r1"), rumor_post("r2")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["r1", "r2"])]
+    leads = [Lead(lead_id="lead-1", title="Rumor-only story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["needs_human_reading"] == 1
+    assert result["gemini_batch_items"] == 1
+    assert result["gemini_batches"] == 1
+    assert len(result["gemini_batch_files"]) == 2  # .json + .md
+    for path in result["gemini_batch_files"]:
+        assert os.path.exists(path)
+        assert "gemini_batches" in path
+    texts = _read_batch_files(result)
+    assert any("WHY THIS NEEDS HUMAN READING" in t for t in texts)
+    assert any("missing" in t.lower() for t in texts)
+    # The export is a reading request, not a result: no fabricated output.
+    assert not any("Gemini found" in t or "Gemini says" in t for t in texts)
+
+
+def test_strong_lead_with_full_evidence_needs_no_reading(tmp_path):
+    base = str(tmp_path)
+    packets = [
+        clip("c1", url="https://example.invalid/c1"),
+        packet("n1", platform="news", kind="post",
+               url="https://example.invalid/n1",
+               metrics={"evidence": "screenshot"}),
+    ]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "n1"])]
+    leads = [Lead(lead_id="lead-1", title="Well-evidenced story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["needs_human_reading"] == 0
+    assert result["gemini_batch_items"] == 0
+    assert result["gemini_batches"] == 0
+    assert result["gemini_batch_files"] == []
+
+
+def test_batch_capped_at_five_items_per_file(tmp_path):
+    base = str(tmp_path)
+    packets, clusters, leads = [], [], []
+    for i in range(7):
+        packets.append(rumor_post(f"r{i}"))
+        clusters.append(Cluster(cluster_id=f"lead-{i}", packet_ids=[f"r{i}"]))
+        leads.append(Lead(lead_id=f"lead-{i}", title=f"Rumor story {i}"))
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["needs_human_reading"] == 7
+    assert result["gemini_batch_items"] == 7
+    assert result["gemini_batches"] == 2  # 5 + 2
+    md_files = [p for p in result["gemini_batch_files"] if p.endswith(".md")]
+    assert len(md_files) == 2
+    first = open(md_files[0], encoding="utf-8").read()
+    assert first.count("## ") == 5  # at most 5 items in one batch file
+
+
+def test_entity_fallback_links_packets_without_a_cluster(tmp_path):
+    base = str(tmp_path)
+    packets = [
+        packet("c1", kind="clip", url="https://example.invalid/c1",
+               metrics={"entities": ["CreatorAlpha"]}),
+        rumor_post("r1"),
+    ]
+    leads = [Lead(lead_id="lead-1", title="Story", entities=["creatoralpha"])]
+    _seed(base, leads, packets)  # no clusters.jsonl at all
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    # Only the entity-matching clip is attached (the bare rumor is not).
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["score"] == 1.0
+    assert latest["lead-1"]["signal_to_noise"] == 1.0
+
+
+def test_lead_with_no_packets_is_scored_zero_and_flagged(tmp_path):
+    base = str(tmp_path)
+    leads = [Lead(lead_id="lead-1", title="Orphan lead")]
+    _seed(base, leads, [])
+
+    result = run_scoring_stage(base=base)
+
+    assert result["leads_scored"] == 1
+    assert result["avg_score"] == 0.0
+    assert result["leads_with_no_packets"] == 1
+    assert result["needs_human_reading"] == 1
+    latest = _latest_leads(base)
+    assert "[MISSING_EVIDENCE] primary_video" in latest["lead-1"]["missing_evidence"]
+
+
+def test_rerun_is_stable(tmp_path):
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1"), rumor_post("r1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1", "r1"])]
+    leads = [Lead(lead_id="lead-1", title="Story")]
+    _seed(base, leads, packets, clusters)
+
+    first = run_scoring_stage(base=base)
+    second = run_scoring_stage(base=base)
+
+    assert first["leads_scored"] == second["leads_scored"] == 1
+    assert first["avg_score"] == second["avg_score"] == 1.0
+    latest = _latest_leads(base)
+    assert latest["lead-1"]["score"] == 1.0
+    # Missing-evidence flags are deduped across runs, not duplicated.
+    flags = latest["lead-1"]["missing_evidence"]
+    assert len(flags) == len(set(flags))
+
+
+def test_empty_data_dir_returns_zeros(tmp_path):
+    result = run_scoring_stage(base=str(tmp_path))
+    assert result == {
+        "leads_scored": 0,
+        "leads_skipped_quarantined": 0,
+        "avg_score": 0.0,
+        "gemini_batch_items": 0,
+        "needs_human_reading": 0,
+        "leads_with_no_packets": 0,
+        "gemini_batches": 0,
+        "gemini_batch_files": [],
+        "bookmark_items": 0,
+        "bookmark_batches": 0,
+        "bookmark_batch_files": [],
+        "bookmarks_skipped_no_url": 0,
+    }
+
+
+def test_missing_evidence_flags_stamped_on_scored_lead(tmp_path):
+    base = str(tmp_path)
+    packets = [clip("c1", url="https://example.invalid/c1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["c1"])]
+    leads = [Lead(lead_id="lead-1", title="Clip only")]
+    _seed(base, leads, packets, clusters)
+
+    run_scoring_stage(base=base)
+
+    latest = _latest_leads(base)
+    flags = latest["lead-1"]["missing_evidence"]
+    assert "[MISSING_EVIDENCE] screenshot" in flags
+    assert "[MISSING_EVIDENCE] news_report" in flags
+    assert "[MISSING_EVIDENCE] primary_video" not in flags
+
+
+def test_import_path_is_exactly_as_the_runner_expects():
+    from s08_scoring.scoring import run_scoring_stage as imported
+
+    assert imported is run_scoring_stage
+    assert callable(imported)
+
+
+def test_batch_json_is_valid_and_item_has_source_url(tmp_path):
+    base = str(tmp_path)
+    packets = [rumor_post("r1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["r1"])]
+    leads = [Lead(lead_id="lead-1", title="Rumor story",
+                  earliest_receipt_url="https://example.invalid/r1")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    json_files = [p for p in result["gemini_batch_files"] if p.endswith(".json")]
+    assert len(json_files) == 1
+    with open(json_files[0], encoding="utf-8") as f:
+        batch = json.load(f)
+    assert batch["kind"] == "transcription"
+    assert len(batch["items"]) == 1
+    item = batch["items"][0]
+    assert item["item_id"] == "lead-1"
+    assert item["source_url"] == "https://example.invalid/r1"
+    assert "WHY THIS NEEDS HUMAN READING" in item["text"]
+
+
+# --- Human-side loop: open bookmarks -> Gemini Web bookmark batches ------
+
+def _enqueue_bookmark(base, url, handle, surface, reason="login wall"):
+    return BookmarkQueue(base=base).enqueue(url, handle, surface, reason)
+
+
+def test_open_bookmarks_exported_as_bookmark_batch(tmp_path):
+    base = str(tmp_path)
+    _enqueue_bookmark(base, "https://www.example.com/reel/alpha001",
+                      "creator_alpha", "instagram")
+    _enqueue_bookmark(base, "https://www.example.com/post/beta002",
+                      "creator_beta", "x")
+
+    result = run_scoring_stage(base=base)
+
+    assert result["bookmark_items"] == 2
+    assert result["bookmark_batches"] == 1
+    assert len(result["bookmark_batch_files"]) == 2  # .json + .md
+    json_files = [p for p in result["bookmark_batch_files"]
+                  if p.endswith(".json")]
+    assert len(json_files) == 1
+    with open(json_files[0], encoding="utf-8") as f:
+        batch = json.load(f)
+    assert batch["batch_id"] == "gemini-bookmark-001"
+    assert batch["kind"] == "bookmark"
+    assert len(batch["items"]) == 2
+    by_surface = {i["surface"]: i for i in batch["items"]}
+    assert by_surface["instagram"]["source_url"] == \
+        "https://www.example.com/reel/alpha001"
+    assert by_surface["instagram"]["handle"] == "creator_alpha"
+    assert by_surface["x"]["source_url"] == \
+        "https://www.example.com/post/beta002"
+    assert all("WHAT TO CHECK" in i["text"] for i in batch["items"])
+    md = open(result["bookmark_batch_files"][1], encoding="utf-8").read()
+    assert "https://www.example.com/reel/alpha001" in md
+
+
+def test_resolved_bookmarks_are_not_exported(tmp_path):
+    base = str(tmp_path)
+    item = _enqueue_bookmark(base, "https://www.example.com/reel/alpha001",
+                             "creator_alpha", "instagram")
+    BookmarkQueue(base=base).resolve(item["item_id"], note="read")
+
+    result = run_scoring_stage(base=base)
+
+    assert result["bookmark_items"] == 0
+    assert result["bookmark_batches"] == 0
+    assert result["bookmark_batch_files"] == []
+
+
+def test_bookmark_batches_chunk_at_five_alongside_lead_batches(tmp_path):
+    base = str(tmp_path)
+    for i in range(7):
+        _enqueue_bookmark(base, f"https://www.example.com/reel/{i}",
+                          f"creator_{i}", "facebook")
+    packets = [rumor_post("r1")]
+    clusters = [Cluster(cluster_id="lead-1", packet_ids=["r1"])]
+    leads = [Lead(lead_id="lead-1", title="Rumor story")]
+    _seed(base, leads, packets, clusters)
+
+    result = run_scoring_stage(base=base)
+
+    assert result["bookmark_items"] == 7
+    assert result["bookmark_batches"] == 2  # 5 + 2
+    # Lead batches are separate files from bookmark batches.
+    assert result["gemini_batches"] == 1
+    assert result["gemini_batch_items"] == 1
+    md_files = [p for p in result["bookmark_batch_files"]
+                if p.endswith(".md")]
+    assert len(md_files) == 2
+    assert open(md_files[0], encoding="utf-8").read().count("## ") == 5
+
+
+def test_bookmark_rerun_reexports_same_open_items_without_duplicating(tmp_path):
+    base = str(tmp_path)
+    _enqueue_bookmark(base, "https://www.example.com/reel/alpha001",
+                      "creator_alpha", "instagram")
+
+    first = run_scoring_stage(base=base)
+    second = run_scoring_stage(base=base)
+
+    assert first["bookmark_items"] == second["bookmark_items"] == 1
+    assert first["bookmark_batch_files"] == second["bookmark_batch_files"]
+    # The queue itself was not duplicated by the export.
+    assert len(BookmarkQueue(base=base).open_items()) == 1

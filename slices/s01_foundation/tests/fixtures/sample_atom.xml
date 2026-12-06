@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Recorded sample: fictional Atom feed. No real handles, no real people. -->
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Fictional Example Atom</title>
+  <entry>
+    <title>Example atom entry</title>
+    <link rel="alternate" href="https://example.invalid/atom/1"/>
+    <id>https://example.invalid/atom/1</id>
+    <published>2026-12-01T10:00:00Z</published>
+    <summary>Atom example summary text.</summary>
+  </entry>
+</feed>

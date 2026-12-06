@@ -1,0 +1,2 @@
+{"transcript_id": "trx_fixture_001", "title": "Fixture comeback transcript one", "platforms": ["youtube", "instagram"], "path": "fixtures/transcripts/trx_fixture_001.txt"}
+{"transcript_id": "trx_fixture_002", "title": "Fixture comeback transcript two", "platforms": ["youtube", "news"], "path": "fixtures/transcripts/trx_fixture_002.txt"}

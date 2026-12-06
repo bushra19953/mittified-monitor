@@ -1,0 +1,44 @@
+{
+  "name": "Peer coverage sample (FIXTURE)",
+  "note": "SYNTHETIC peer items for miss-audit tests only.",
+  "items": [
+    {
+      "peer": "Fixture Peer A",
+      "title": "fixture story one",
+      "entities": [
+        "fixture creator alpha"
+      ],
+      "slang": [
+        "fixture slang one"
+      ],
+      "region": "gaming",
+      "published_at": "2026-12-01T10:00:00+00:00",
+      "views": 50000
+    },
+    {
+      "peer": "Fixture Peer B",
+      "title": "fixture story two",
+      "entities": [
+        "fixture creator beta",
+        "fixture creator gamma"
+      ],
+      "slang": [],
+      "region": "rap",
+      "published_at": "2026-12-02T10:00:00+00:00",
+      "views": 120000
+    },
+    {
+      "peer": "Fixture Peer A",
+      "title": "fixture story three",
+      "entities": [
+        "fixture creator delta"
+      ],
+      "slang": [
+        "fixture slang two"
+      ],
+      "region": "civic",
+      "published_at": "2026-12-03T10:00:00+00:00",
+      "views": 8000
+    }
+  ]
+}

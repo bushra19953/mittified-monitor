@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Historical Reddit .rss shape (RSS 2.0 <item>), pre-shutdown.
+     Reddit removed public .rss on 2026-11-13; this fixture records the
+     shape the adapter must still parse if the endpoint ever returns,
+     using clearly fake content only. No live data. -->
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Example Subreddit</title>
+    <link>https://www.reddit.com/r/example/</link>
+    <description>Fixture subreddit feed</description>
+    <item>
+      <title>Example post about a creator drama thread</title>
+      <link>https://www.reddit.com/r/example/comments/abc123/example_post_about_a_creator/</link>
+      <guid isPermaLink="true">https://www.reddit.com/r/example/comments/abc123/example_post_about_a_creator/</guid>
+      <pubDate>Sun, 06 Dec 2026 01:00:00 +0000</pubDate>
+      <author>fixture_user_one</author>
+      <dc:creator>fixture_user_one</dc:creator>
+      <description>Fixture description text.</description>
+    </item>
+    <item>
+      <title>Second example post with no author field</title>
+      <link>https://www.reddit.com/r/example/comments/def456/second_example_post/</link>
+      <guid isPermaLink="true">https://www.reddit.com/r/example/comments/def456/second_example_post/</guid>
+      <pubDate>Sun, 06 Dec 2026 00:30:00 +0000</pubDate>
+      <description>Fixture description text.</description>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Creator Alpha — uploads</title>
+  <entry>
+    <id>yt:video:alpha100</id>
+    <title>Creator Alpha tries the new format</title>
+    <link href="https://www.example.com/watch?v=alpha100"/>
+    <author><name>creator_alpha</name></author>
+    <published>2026-12-01T07:30:00+00:00</published>
+  </entry>
+  <entry>
+    <id>yt:video:alpha101</id>
+    <title>Creator Alpha answers comments</title>
+    <link href="https://www.example.com/watch?v=alpha101"/>
+    <author><name>creator_alpha</name></author>
+    <published>2026-12-01T07:45:00+00:00</published>
+  </entry>
+  <entry>
+    <id>yt:video:alpha102</id>
+    <title></title>
+    <link href="https://www.example.com/watch?v=alpha102"/>
+    <author><name>creator_alpha</name></author>
+    <published>2026-12-01T08:00:00+00:00</published>
+  </entry>
+</feed>

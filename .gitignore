@@ -1,0 +1,14 @@
+data/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+**/.venv
+data_live/
+scratch_*/
+*.db
+.env
+data_live_dev_*/
+facebook_state.json

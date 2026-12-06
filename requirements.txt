@@ -1,0 +1,16 @@
+pytest>=8
+playwright>=1.44
+# TikTok direct collector (slices/s02_sweep/tiktok.py): yt-dlp/yt-dlp,
+# Unlicense. Proven live 2026-12-06 (v2026.12.06) on public TikTok
+# videos with no login, no cookies, no session. No impersonation dep
+# (curl_cffi) is installed on purpose — see tiktok.py header.
+yt-dlp>=2026.12.6
+# Instagram collector (slices/s02_sweep/instagram.py): instaloader/
+# instaloader, MIT. Proven live 2026-12-06 (v4.16.1) on public
+# Instagram profiles (@mittified, @duckybhai, @soomrosays) with no
+# login, no session, no cookies. Private profiles are skipped in code;
+# followers/followees/comments need a login and are never requested.
+# Frozen Windows build: pip install -r requirements.txt on the build
+# machine; the .spec auto-collects slice modules as hiddenimports and
+# PyInstaller follows the instaloader import from instagram.py.
+instaloader>=4.16.1

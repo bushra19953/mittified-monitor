@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mittified Monitor - jittered sweep schedule (Windows Task Scheduler 1.2).
+     Import (admin Command Prompt, from the project folder):
+         schtasks /create /tn "MittifiedMonitor\Sweeps" /xml "MittifiedMonitor-Sweeps.xml" /f
+     The /tn MUST match the URI below or the import fails.
+     Jitter: Task Scheduler has no per-run jitter; RandomDelay (30 min) on the
+     daily 07:00 trigger plus hourly repetition gives jittered 1-2h sweeps.
+     Runs as the interactive user (LeastPrivilege) - the app must never run
+     as admin and never touches Zubair's real logins (tasks 3, 11).
+     The exe path below assumes the install step in INSTALL.md
+     (C:\Program Files\MittifiedMonitor). Adjust the Command element if
+     installed elsewhere. The exe must accept a sweep argument (headless
+     one-pass sweep, no UI) - see INSTALL.md integration note. -->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Date>2026-12-06T00:00:00</Date>
+    <Author>MittifiedMonitor</Author>
+    <URI>\MittifiedMonitor\Sweeps</URI>
+    <Description>Mittified Monitor: jittered 1-2h public-feed sweeps (YouTube, Instagram, News/TV, X, Facebook, TikTok). $0, public data only, read-only sessions.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-12-07T07:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <RandomDelay>PT30M</RandomDelay>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+      <Repetition>
+        <Interval>PT1H</Interval>
+        <Duration>PT16H</Duration>
+        <StopAtDurationEnd>true</StopAtDurationEnd>
+      </Repetition>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\MittifiedMonitor\MittifiedMonitor.exe</Command>
+      <Arguments>--sweep</Arguments>
+      <WorkingDirectory>C:\Program Files\MittifiedMonitor</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>

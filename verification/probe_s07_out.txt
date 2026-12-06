@@ -1,0 +1,74 @@
+PASS 61 shared entity within window clusters
+PASS 61 shared keyword, no shared entity, stays split
+PASS 61 same entity 73h apart stays split (72h window)
+PASS 61 entity-less packet is singleton
+PASS 61 exactly-72h boundary clusters :: got 1 clusters
+PASS 62 saboot/suboot fold
+PASS 62 kia->kya + yaaaar->yaar :: kya yaar
+PASS 62 entity variants merge
+PASS 62 phrase canonical equality
+PASS 62 Urdu-script NOT transliterated (documented limit) :: ثبوت چاہیے
+PASS 63 re-upload collapses to earliest origin :: DedupeResult(origin_packet_id='o1', duplicate_of={'o2': 'o1'}, dropped_packet_ids=['o2'])
+PASS 63 low-overlap packet is not a duplicate
+PASS 63 empty list origin blank
+PASS 63 overlap metric sane
+PASS 64 stamp points at origin not mirror :: 2026-12-01T10:00:00+00:00 https://example.test/watch/o1
+PASS 65 khabri published, no gap -> BLOCKED :: khabri_already_published_no_gap
+PASS 65 gap 1: unanswered comment gap -> PASS :: {'gaps_found': ['unanswered_comment_gap'], 'gap_phrases': ['proof?', 'biased']}
+PASS 65 gap 2: missing primary receipt -> PASS
+PASS 65 gap 3: skipped upstream origin -> PASS
+PASS 65 not published -> PASS
+PASS 65 admit_lead applies named refusal to lead :: khabri_already_published_no_gap
+PASS 66 arrest self-claim, no corroboration -> BLOCKED
+PASS 66 arrest self-claim + witness -> PASS
+PASS 66 arrest self-claim + news -> PASS
+PASS 66 arrest self-claim + fir -> PASS
+PASS 66 arrest self-claim + third_party_receipt -> PASS
+PASS 66 unknown corroboration kind does NOT count
+PASS 66 non-stakes claim passes
+PASS 66 third-party claim passes without corroboration
+PASS 67 fresh entity factor 1.0
+PASS 67 one staged prank halves
+PASS 67 repeat offender halves again
+PASS 67 repeat offender flag at threshold 2
+PASS 67 genuine outcome buys back one halving
+PASS 67 floor 0.10, never zeroed
+PASS 67 apply_to_score uses worst offender :: 1.0 {'creatoralpha': 0.1}
+PASS 67 invalid outcome rejected
+PASS 67 ledger persists across instances (JSONL) :: (8, 1)
+PASS 68 dominant skepticism + view spike = manufactured bait :: bait=True share=0.8 w=0.19999999999999996
+PASS 68 skepticism without spike downweights but not bait
+PASS 68 no skepticism full weight
+PASS 68 proof demands counted separately :: share=0.75
+PASS 68 empty comments neutral
+PASS 69 isolated single clip -> BLOCKED
+PASS 69 single clip + spillover deleted_upload -> PASS
+PASS 69 single clip + spillover sponsor_action -> PASS
+PASS 69 single clip + spillover legal_action -> PASS
+PASS 69 single clip + spillover multi_creator_response -> PASS
+PASS 69 multi-packet passes
+PASS 69 multi-platform passes
+PASS 70 no primary receipt -> BLOCKED
+PASS 70 with receipt -> PASS
+PASS 70 admit_lead quarantines + names reason :: quarantined no_primary_receipt_quarantine
+PASS 70 greenlit feed excludes blocked despite high score
+PASS 70 greenlit feed FAIL-CLOSED without context :: no_gate_context_fail_closed
+PASS 70 context_from_packets: comment-only has no receipt
+PASS 70 context_from_packets: clip+URL is a video receipt
+PASS 70 context_from_packets: news post is a news_report receipt
+PASS no-bypass: admit_lead has no force/skip/bypass param :: ['ctx', 'lead']
+PASS no-bypass: admit_cluster has no force/skip/bypass param :: ['claim_kind', 'cluster', 'corroboration', 'gap', 'khabri_published', 'packets', 'self_claim_only', 'spillover']
+PASS no-bypass: greenlit_feed has no force/skip/bypass param :: ['contexts', 'leads']
+PASS no-bypass: run_all_gates has no force/skip/bypass param :: ['ctx']
+PASS no-bypass: quarantine_gate has no force/skip/bypass param :: ['ctx']
+PASS no-bypass: khabri_gap_gate has no force/skip/bypass param :: ['ctx']
+PASS no-bypass: corroboration_gate has no force/skip/bypass param :: ['ctx']
+PASS no-bypass: single_clip_gate has no force/skip/bypass param :: ['ctx']
+PASS no-bypass: admit_lead calls run_all_gates
+PASS no-bypass: admit_cluster calls run_all_gates
+PASS no-bypass: greenlit_feed calls run_all_gates
+PASS no-bypass: registry is exactly the 4 gates
+PASS no-bypass: inventory covers all 4 gates
+PASS OBSERVE admit_cluster returns verdict unapplied (caller must act)
+
+FAILURES: 0

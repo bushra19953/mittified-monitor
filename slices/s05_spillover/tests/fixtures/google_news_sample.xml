@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fixture only: Google News RSS search-feed SHAPE with fictional
+     creator names (Creator Alpha / Rival Gamma). No real headlines,
+     no network. Structure mirrors a real fetch: <source> outlet on
+     every item, CBMi-style guid, RFC-822 pubDate, no <author>. -->
+<rss version="2.0">
+  <channel>
+    <title>"Creator Alpha" - Google News</title>
+    <link>https://news.google.com/rss/search?q=Creator+Alpha&amp;hl=en-PK&amp;gl=PK&amp;ceid=PK:en</link>
+    <item>
+      <title>Creator Alpha indicted in app promotion case - Dawn</title>
+      <link>https://news.google.com/rss/articles/CBMiTestGuidAlpha1?oc=5</link>
+      <guid isPermaLink="false">CBMiTestGuidAlpha1</guid>
+      <pubDate>Sat, 05 Dec 2026 08:00:00 GMT</pubDate>
+      <description>&lt;a href="https://news.google.com/rss/articles/CBMiTestGuidAlpha1"&gt;Creator Alpha indicted&lt;/a&gt;</description>
+      <source url="https://www.dawn.com">Dawn</source>
+    </item>
+    <item>
+      <title>FIR lodged against Creator Alpha, Rival Gamma named in complaint - The Express Tribune</title>
+      <link>https://news.google.com/rss/articles/CBMiTestGuidAlpha2?oc=5</link>
+      <guid isPermaLink="false">CBMiTestGuidAlpha2</guid>
+      <pubDate>Sat, 05 Dec 2026 09:30:00 GMT</pubDate>
+      <description>&lt;a href="https://news.google.com/rss/articles/CBMiTestGuidAlpha2"&gt;FIR lodged&lt;/a&gt;</description>
+      <source url="https://tribune.com.pk">The Express Tribune</source>
+    </item>
+    <item>
+      <link>https://news.google.com/rss/articles/CBMiTestGuidNoTitle?oc=5</link>
+      <guid isPermaLink="false">CBMiTestGuidNoTitle</guid>
+      <pubDate>Sat, 05 Dec 2026 10:00:00 GMT</pubDate>
+      <source url="https://www.dawn.com">Dawn</source>
+    </item>
+    <item>
+      <title>Creator Alpha item with no link anywhere - Dawn</title>
+      <guid isPermaLink="false">CBMiTestGuidNoLink</guid>
+      <pubDate>Sat, 05 Dec 2026 10:30:00 GMT</pubDate>
+      <source url="https://www.dawn.com">Dawn</source>
+    </item>
+  </channel>
+</rss>

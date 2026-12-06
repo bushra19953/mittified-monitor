@@ -1,0 +1,71 @@
+PASS 71 SNR = receipts/rumors (3/4 = 0.75) :: ScoreBreakdown(receipts=3, rumors=4, signal_to_noise=0.75, tiktok_penalty_applied=False, friction_bonus=0.0, pr_stunt_penalty_applied=False, final_score=0.75)
+PASS 71 zero rumors uses floor of 1 (SNR = receipts) :: 1.0
+PASS 71 snr bands
+PASS 71 apply_to_lead writes score fields :: 0.75 0.75
+PASS 72 full phase ladder claim->response->counter-receipt->institutional :: ['claim', 'response', 'counter-receipt', 'institutional']
+PASS 72 current_phase is institutional
+PASS 72 apply_to_cluster stamps phase
+PASS 72 receipt before any response is NOT counter-receipt
+PASS 72 phases never move backwards
+PASS 72 empty packet list is claim
+PASS 73 below trigger stays idle
+PASS 73 at trigger fires
+PASS 73 holds between clear and trigger
+PASS 73 below clear goes idle
+PASS 73 retrigger counts
+PASS 73 trigger<=clear refused
+PASS 73 state round-trips through dict
+PASS 74 TikTok-only penalised x0.5 :: ScoreBreakdown(receipts=2, rumors=0, signal_to_noise=2.0, tiktok_penalty_applied=True, friction_bonus=0.0, pr_stunt_penalty_applied=False, final_score=1.0)
+PASS 74 TikTok + X rumor post escapes penalty (GAP: X post is not corroboration) :: ScoreBreakdown(receipts=2, rumors=1, signal_to_noise=2.0, tiktok_penalty_applied=False, friction_bonus=0.0, pr_stunt_penalty_applied=False, final_score=2.0)
+PASS 74 TikTok + genuine corroboration not penalised
+PASS 75 one side = no friction bonus
+PASS 75 two-sided friction + curiosity bonus (0.5 + 0.4) :: 0.9
+PASS 75 friction bonus capped at 1.0
+PASS 75 recycled PR stunt, zero new receipts downranked x0.4 :: ScoreBreakdown(receipts=3, rumors=4, signal_to_noise=0.75, tiktok_penalty_applied=False, friction_bonus=0.0, pr_stunt_penalty_applied=True, final_score=0.3)
+PASS 75 PR stunt WITH new receipts not downranked
+PASS 76 fingerprint order-independent, same window :: 3410ae1dadc1befd vs 3410ae1dadc1befd
+PASS 76 fingerprint changes in a new window
+PASS 76 spelling-variant pair gives DIFFERENT fingerprint (GAP: no canonicalisation) :: 9c0292e2851b634e vs d47ae6d66575a1d2
+PASS 76 rejected feud is muted
+PASS 76 watching is not muted
+PASS 76 covered feud is muted
+PASS 76 rumor does NOT reopen muted feud
+PASS 76 new primary receipt with unseen URL reopens
+PASS 76 same URL cannot reopen twice
+PASS 76 direct reply from pair member reopens (consistent naming)
+PASS 76 GAP: handle 'creator_beta' does NOT match display entity 'Creator Beta' :: reopen missed: separator style ('_' vs ' ') is not normalized
+PASS 76 reply from outsider does NOT reopen
+PASS 76 registry persists via JSONL (muted after reload)
+PASS 77 valid card: 1 hook line, 3 exhibits <5s, gap angle, verbatim exact
+PASS 77 four exhibits refused
+PASS 77 exactly-5s exhibit refused
+PASS 77 zero exhibits refused
+PASS 77 multi-line hook refused
+PASS 77 empty gap angle refused
+PASS 77 empty verbatim refused
+PASS 77 pick_exhibits: 3 earliest primary receipts, 4.5s windows :: [{'url': 'https://example.test/v1', 'start_s': 0.0, 'end_s': 4.5, 'caption': ''}, {'url': 'https://example.test/v2', 'start_s': 0.0, 'end_s': 4.5, 'caption': ''}, {'url': 'https://example.test/v3', 'start_s': 0.0, 'end_s': 4.5, 'caption': ''}]
+PASS 77 pick_exhibits empty without receipts
+PASS 78 twelve items -> 3 batches of <=5 :: [5, 5, 2]
+PASS 78 chunk size 6 refused
+PASS 78 comment-gap item caps at first 50 comments
+PASS 78 empty item refused
+PASS 78 unknown batch kind refused
+PASS 78 markdown is paste-ready (ids, sources, text)
+PASS 78 write_batch writes .json + .md
+PASS 78 written JSON parses with 5 items
+PASS 78 module performs no network I/O (no urllib/requests/socket/http)
+PASS 78 zero OCR: no OCR library/engine referenced in module
+PASS 79 test fixture video generated
+PASS 79 strip_clutter drops clutter/silence, keeps ranges :: keep=[ClipSegment(start_s=0, end_s=3, label='keep'), ClipSegment(start_s=6, end_s=10, label='keep')] removed=[ClipSegment(start_s=3, end_s=5, label='clutter'), ClipSegment(start_s=5, end_s=6, label='silence')]
+PASS 79 ffmpeg trim done, output exists, original sha unchanged :: {'status': 'done', 'out_path': '/tmp/tmps5tmz838/working.mp4', 'original_sha256_before': 'c7ebdfe5987fda8bba2d87e78401789a9fa59935aa8f419bca498511c1788bee', 'original_sha256_after': 'c7ebdfe5987fda8bba2d87e78401789a9fa59935aa8f419bca498511c1788bee', 'exists': True}
+OBSERVE 79 output duration (kept 0-3s + 6-10s = 7s expected): 7.200000s (keyframe-aligned -c copy, see module docstring)
+PASS 79 out_path == original refused
+PASS 79 all-clutter refused
+PASS 79 no-ffmpeg path writes command file, no fake output :: {'status': 'planned', 'reason': 'ffmpeg not installed; command written for the operator', 'cmd_path': '/tmp/tmps5tmz838/w2.mp4.cmd.txt', 'out_path': '/tmp/tmps5tmz838/w2.mp4'}
+PASS 79 GAP: no automatic silence/clutter DETECTION (labels are caller-supplied)
+PASS 80 rumor-only packet flags all three receipt types :: ['[MISSING_EVIDENCE] news_report', '[MISSING_EVIDENCE] primary_video', '[MISSING_EVIDENCE] screenshot']
+PASS 80 complete evidence -> no missing types
+PASS 80 flags dedupe and keep existing :: ['[MISSING_EVIDENCE] news_report', '[MISSING_EVIDENCE] primary_video', '[MISSING_EVIDENCE] screenshot']
+PASS 80 evidence classification: clip+URL primary, news corroboration, post rumor
+
+FAILURES: 0

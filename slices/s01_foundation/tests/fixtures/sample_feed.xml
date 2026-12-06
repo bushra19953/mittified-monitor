@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Recorded sample: fictional RSS 2.0 feed. No real handles, no real people. -->
+<rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/">
+  <channel>
+    <title>Fictional Example Feed</title>
+    <link>https://example.invalid/feed</link>
+    <item>
+      <title>Example post one</title>
+      <link>https://example.invalid/posts/1</link>
+      <guid>https://example.invalid/posts/1</guid>
+      <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+      <description>First example post text.</description>
+      <slash:comments>12</slash:comments>
+    </item>
+    <item>
+      <title>Example post two</title>
+      <link>https://example.invalid/posts/2</link>
+      <guid>https://example.invalid/posts/2</guid>
+      <pubDate>Mon, 01 Dec 2026 11:30:00 GMT</pubDate>
+      <description>Second example post text.</description>
+      <slash:comments>3</slash:comments>
+    </item>
+    <item>
+      <title>Example post three</title>
+      <link>https://example.invalid/posts/3</link>
+      <guid>https://example.invalid/posts/3</guid>
+      <pubDate>Tue, 02 Dec 2026 09:15:00 GMT</pubDate>
+      <description>Third example post text, no comment count.</description>
+    </item>
+  </channel>
+</rss>

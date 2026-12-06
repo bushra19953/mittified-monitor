@@ -1,0 +1,159 @@
+"""Tests for clustering.py (SOP tasks 61, 63, 64)."""
+
+from s07_gates.clustering import (
+    apply_receipt_stamp,
+    cluster_packets,
+    collapse_duplicates,
+    earliest_receipt,
+    packet_entities,
+    transcript_overlap,
+)
+from tests.helpers import lead, pkt
+
+
+def test_shared_entity_within_window_clusters():
+    a = pkt("p1", "CreatorAlpha responds to CreatorBeta", ["CreatorAlpha", "CreatorBeta"])
+    b = pkt(
+        "p2",
+        "CreatorBeta replies to CreatorAlpha",
+        ["CreatorAlpha", "CreatorBeta"],
+        at="2026-12-01T20:00:00+00:00",
+        platform="instagram",
+        handle="CreatorBeta",
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 1
+    assert set(clusters[0].packet_ids) == {"p1", "p2"}
+    assert clusters[0].entities == ["creatoralpha", "creatorbeta"]
+
+
+def test_no_shared_entity_never_clusters():
+    a = pkt("p1", "CreatorAlpha solo vlog", ["CreatorAlpha"])
+    b = pkt("p2", "CreatorGamma gaming stream", ["CreatorGamma"], handle="CreatorGamma")
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_same_entity_far_apart_in_time_stays_split():
+    a = pkt("p1", "CreatorAlpha post", ["CreatorAlpha"])
+    b = pkt(
+        "p2",
+        "CreatorAlpha post ten days later",
+        ["CreatorAlpha"],
+        at="2026-12-11T10:00:00+00:00",
+    )
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2
+
+
+def test_time_window_boundary():
+    a = pkt("p1", "CreatorAlpha post", ["CreatorAlpha"])
+    inside = pkt(
+        "p2", "CreatorAlpha follow up", ["CreatorAlpha"], at="2026-12-04T09:00:00+00:00"
+    )  # 71h later: inside the 72h window
+    outside = pkt(
+        "p3", "CreatorAlpha later", ["CreatorAlpha"], at="2026-12-07T10:00:00+00:00"
+    )  # 73h after p2 and 144h after p1: outside the window from both
+    clusters = cluster_packets([a, inside, outside])
+    assert len(clusters) == 2
+    together = next(c for c in clusters if "p1" in c.packet_ids)
+    assert "p2" in together.packet_ids
+    assert "p3" not in together.packet_ids
+
+
+def test_entity_spelling_variants_cluster_together():
+    a = pkt("p1", "post", ["Creator Alpha"])
+    b = pkt("p2", "post", ["creatoralpha"], handle="CreatorBeta")
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 1
+    assert clusters[0].entities == ["creatoralpha"]
+
+
+def test_packet_without_entities_is_singleton():
+    a = pkt("p1", "some random text with no entities", [])
+    b = pkt("p2", "some random text with no entities", [])
+    clusters = cluster_packets([a, b])
+    assert len(clusters) == 2  # keyword-identical text alone never clusters
+
+
+def test_transcript_overlap():
+    assert transcript_overlap("alpha beta gamma", "alpha beta gamma") == 1.0
+    assert transcript_overlap("alpha beta", "gamma delta") == 0.0
+    assert transcript_overlap("alpha beta gamma", "alpha beta delta") == 0.5
+    assert transcript_overlap("", "alpha") == 0.0
+
+
+def test_collapse_duplicates_keeps_earliest_origin():
+    origin = pkt(
+        "p1",
+        "CreatorAlpha addresses the controversy in detail tonight",
+        ["CreatorAlpha"],
+    )
+    reupload = pkt(
+        "p2",
+        "CreatorAlpha addresses the controversy in detail tonight reupload",
+        ["CreatorAlpha"],
+        at="2026-12-01T14:00:00+00:00",
+        handle="ChannelDelta",
+    )
+    mirror = pkt(
+        "p3",
+        "reaction to CreatorAlpha addresses the controversy in detail tonight",
+        ["CreatorAlpha"],
+        at="2026-12-01T18:00:00+00:00",
+        handle="ChannelDelta",
+    )
+    distinct = pkt(
+        "p4",
+        "CreatorBeta talks about cricket match results today",
+        ["CreatorBeta"],
+        at="2026-12-01T19:00:00+00:00",
+        handle="CreatorBeta",
+    )
+    result = collapse_duplicates([origin, reupload, mirror, distinct])
+    assert result.origin_packet_id == "p1"
+    assert result.duplicate_of["p2"] == "p1"
+    assert result.duplicate_of["p3"] == "p1"
+    assert "p4" not in result.duplicate_of
+    assert result.dropped_packet_ids == ["p2", "p3"]
+
+
+def test_collapse_duplicates_empty():
+    result = collapse_duplicates([])
+    assert result.origin_packet_id == ""
+
+
+def test_earliest_receipt_picks_origin_not_mirror():
+    origin = pkt("p1", "original clip", ["CreatorAlpha"], at="2026-12-01T10:00:00+00:00")
+    mirror = pkt(
+        "p2",
+        "original clip reupload",
+        ["CreatorAlpha"],
+        at="2026-12-01T12:00:00+00:00",
+        handle="ChannelDelta",
+    )
+    # list given out of order on purpose
+    at, url = earliest_receipt([mirror, origin])
+    assert at == "2026-12-01T10:00:00+00:00"
+    assert url == "https://example.test/watch/p1"
+
+
+def test_apply_receipt_stamp_sets_lead_fields():
+    origin = pkt("p1", "original clip", ["CreatorAlpha"])
+    mirror = pkt(
+        "p2",
+        "original clip reupload",
+        ["CreatorAlpha"],
+        at="2026-12-01T15:00:00+00:00",
+        handle="ChannelDelta",
+    )
+    ld = lead()
+    apply_receipt_stamp(ld, [mirror, origin])
+    assert ld.earliest_receipt_at == "2026-12-01T10:00:00+00:00"
+    assert ld.earliest_receipt_url == "https://example.test/watch/p1"
+
+
+def test_packet_entities_from_vocab_fallback():
+    p = pkt("p1", "creatoralpha and creatorbeta argue", [])
+    ents = packet_entities(p, entity_vocab={"creatoralpha", "creatorbeta"})
+    assert ents == {"creatoralpha", "creatorbeta"}

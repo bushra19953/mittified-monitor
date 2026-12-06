@@ -1,0 +1,5 @@
+{"video_id": "vid_alpha_001", "channel": "Creator Alpha", "handle": "@creator_alpha_fixture", "views": 120000, "age_min": 600, "comments": 2400, "shares_first_hour": 900}
+{"video_id": "vid_alpha_002", "channel": "Creator Alpha", "handle": "@creator_alpha_fixture", "views": 2100, "age_min": 1440, "comments": 12, "shares_first_hour": 5}
+{"video_id": "vid_beats_001", "channel": "Rising Beats", "handle": "@rising_beats_fixture", "views": 3000, "age_min": 30, "comments": 45, "shares_first_hour": 120}
+{"video_id": "vid_mega_001", "channel": "Mega Commentary", "handle": "@mega_commentary_fixture", "views": 500000, "age_min": 600, "comments": 400, "shares_first_hour": 200}
+{"video_id": "vid_mega_002", "channel": "Mega Commentary", "handle": "@mega_commentary_fixture", "views": 210000, "age_min": 1440, "comments": 900, "shares_first_hour": 150}
