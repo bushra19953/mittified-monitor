@@ -991,11 +991,45 @@ class _RealStoriesLoader:
                 return str(cookie.value)
         return None
 
+    def _new_plain_session(self):
+        """Plain requests session from the session file's cookies.
+
+        The instaloader context session's home page can carry the
+        lsd token but no dtsg (proven live 2026-12-07: 613KB page,
+        lsd present, DTSGInitialData absent), which leaves Polaris
+        skipped. The same page via a plain session carries both.
+        Tests replace this factory with their fake transport.
+        """
+        import requests
+
+        plain = requests.Session()
+        state = getattr(self, "_session_state", None)
+        cookies = getattr(state, "cookies", None) if state else None
+        for cookie in (cookies or []):
+            plain.cookies.set(cookie.name, cookie.value,
+                              domain=".instagram.com")
+        return plain
+
+    @staticmethod
+    def _tokens_from_html(html):
+        """(lsd, dtsg) from a home-page body, either possibly None."""
+        lsd_match = _LSD_RE.search(html or "")
+        dtsg_match = _DTSG_RE.search(html or "")
+        lsd = lsd_match.group(1) if lsd_match else None
+        dtsg = dtsg_match.group(1) if dtsg_match else None
+        return lsd, dtsg
+
     def _fetch_page_tokens(self):
         """(lsd, dtsg) from the session home page, cached.
 
         The Polaris POST needs both tokens (they live in the
         page's embedded JSON; proven present live 2026-12-06).
+        First try the instaloader context session; when its page
+        lacks either token, retry once with a plain session built
+        from the session file's cookies (proven live 2026-12-07:
+        the instaloader page carried lsd but no dtsg, the plain
+        page carried both). A plain pair, when complete, wins
+        wholesale — the tokens belong to one page load.
         Returns (None, None) when the page cannot be read or
         carries no tokens — the caller skips Polaris, never raises.
         """
@@ -1009,12 +1043,22 @@ class _RealStoriesLoader:
                 headers={"User-Agent": _WEB_USER_AGENT,
                          "Accept": "text/html"}, timeout=20)
             html = getattr(resp, "text", "") or ""
-            lsd_match = _LSD_RE.search(html)
-            dtsg_match = _DTSG_RE.search(html)
-            lsd = lsd_match.group(1) if lsd_match else None
-            dtsg = dtsg_match.group(1) if dtsg_match else None
+            lsd, dtsg = self._tokens_from_html(html)
         except Exception:
             lsd = dtsg = None
+        if (not lsd or not dtsg) and self._session_state is not None:
+            try:
+                plain = self._new_plain_session()
+                resp = plain.get(
+                    "https://www.instagram.com/",
+                    headers={"User-Agent": _WEB_USER_AGENT,
+                             "Accept": "text/html"}, timeout=20)
+                html = getattr(resp, "text", "") or ""
+                plain_lsd, plain_dtsg = self._tokens_from_html(html)
+                if plain_lsd and plain_dtsg:
+                    lsd, dtsg = plain_lsd, plain_dtsg
+            except Exception:
+                pass
         self._page_tokens = (lsd, dtsg)
         return self._page_tokens
 

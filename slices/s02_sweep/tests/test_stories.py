@@ -796,6 +796,14 @@ _HOME_HTML_WITH_TOKENS = (
     '"DTSGInitialData",[],{"token":"dtsg-fixture"}'
     '</script></html>')
 
+# Live 2026-12-07: the instaloader session's home page carried lsd
+# but no DTSGInitialData — Polaris kept skipping on "no tokens"
+# while the same page via a plain session carried both.
+_HOME_HTML_LSD_ONLY = (
+    '<html><script type="application/json">'
+    '"LSD",[],{"token":"lsd-fixture"}'
+    '</script></html>')
+
 _PROFILE_PAGE_HTML = (
     '<html><script type="application/json">'
     '{"page_logging":{"name":"ProfilePage","params":'
@@ -918,6 +926,9 @@ def _chain_loader(tmp_path, routes, username="fixture-handle",
     assert real.apply_session() >= 1
     fake = FakeChainSession(routes)
     real._instaloader.context._session = fake
+    # The plain-session token retry must use the same fake
+    # transport, never the live network.
+    real._new_plain_session = lambda: fake
     return real, fake
 
 
@@ -1003,6 +1014,31 @@ def test_get_stories_polaris_skipped_without_tokens(tmp_path):
     assert list(real.get_stories([111])) == []
     assert not any(c["method"] == "POST" for c in fake.calls)
     assert "polaris skipped: no tokens" in real._fallback_notes
+
+
+def test_get_stories_polaris_retries_plain_session_when_dtsg_missing(
+        tmp_path):
+    # Live 2026-12-07: the instaloader session's home page carried
+    # lsd but no DTSGInitialData. The plain retry must supply the
+    # missing dtsg so Polaris fires instead of being skipped.
+    routes = _chain_routes(polaris=_POLARIS_FIXTURE)
+    routes[3] = ("instagram.com/",
+                 FakeChainResponse(200, None, text=_HOME_HTML_LSD_ONLY))
+    real, fake = _chain_loader(
+        tmp_path, routes, cookies={"csrftoken": "csrf-fixture"})
+    plain = FakeChainSession([
+        ("instagram.com/",
+         FakeChainResponse(200, None, text=_HOME_HTML_WITH_TOKENS))])
+    real._new_plain_session = lambda: plain
+    stories = list(real.get_stories([111]))
+    assert len(stories) == 1
+    assert list(stories[0].get_items())[0].mediaid == "444555666777888"
+    posts = [c for c in fake.calls if c["method"] == "POST"]
+    assert len(posts) == 1
+    assert posts[0]["data"]["doc_id"] == "28449850404637481"
+    assert "polaris skipped: no tokens" not in real._fallback_notes
+    assert any(c["method"] == "GET" and "instagram.com/" in c["url"]
+               for c in plain.calls)
 
 
 def test_get_stories_polaris_html_shell_falls_through(tmp_path):
