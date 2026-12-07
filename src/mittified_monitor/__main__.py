@@ -126,14 +126,47 @@ def _run_sweep() -> int:
               f"failed_surfaces={smoke.failed_surfaces or 'none'}")
         return 0
     if had_real_adapters:
-        # Comments + stories (2026-12-06 workstream): proven adapters
-        # run in the SAME runner pass, after the post/clip adapters, so
-        # the YouTube comments adapter can read this pass's fresh video
-        # ids from the store at poll time. IG/FB stories run here too,
-        # with the isolated read-only session when its file exists and
-        # anonymously otherwise (their content is login-gated without
-        # it — proven twice, firsthand). Reddit comments run after the
-        # runner (collect function, explicit dedupe) — see below.
+        # Stories FIRST (2026-12-07): stories are ephemeral (24h) and
+        # do not depend on this pass's store, so they run before the
+        # slow feeds — appended last they starved on the 900s budget
+        # (proven live 2026-12-07: the IG stories adapter was skipped,
+        # "time budget reached", in the pipeline run that proved the
+        # wiring). The isolated read-only session is resolved once
+        # from config ([sessions] storage_state under the data dir)
+        # and passed to both builders; None when the file does not
+        # exist yet, so the adapters keep their anonymous behaviour
+        # until the human one-time login creates it (see
+        # slices/s02_sweep/create_session.py). The sweep itself never
+        # logs in and never writes the session file.
+        # Comments stay AFTER the post/clip adapters (2026-12-06
+        # workstream): the YouTube comments adapter reads this pass's
+        # fresh video ids from the store at poll time (and TikTok
+        # comments reads this pass's clip packets). Reddit comments
+        # run after the runner (collect function, explicit dedupe) —
+        # see below.
+        from s02_sweep.sessions import session_state_from_config
+        from s02_sweep.stories import (
+            build_facebook_stories_adapters,
+            build_instagram_stories_adapters)
+
+        _stories_session = session_state_from_config(cfg, base)
+        _stories_adapters = build_instagram_stories_adapters(
+            cfg, session_state=_stories_session)
+        _stories_adapters += build_facebook_stories_adapters(
+            cfg, session_state=_stories_session)
+        if cfg.has_section("tiktok"):
+            from s02_sweep.tiktok_stories import (
+                TikTokStoriesAdapter, stories_from_config)
+
+            if stories_from_config(cfg):
+                _tt_handles = [
+                    h.strip().lstrip("@")
+                    for h in cfg.get("tiktok", "handles",
+                                     fallback="").split(",")
+                    if h.strip()]
+                _stories_adapters.append(TikTokStoriesAdapter(
+                    handles=_tt_handles or None))
+        adapters[0:0] = _stories_adapters
         from mittified_monitor.core.store import JsonlStore as _JsonlStore
 
         def _cfg_int(section, key, default):
@@ -152,8 +185,6 @@ def _run_sweep() -> int:
             from s02_sweep.tiktok_comments import (
                 TikTokCommentsAdapter, comments_from_config,
                 videos_from_clip_packets)
-            from s02_sweep.tiktok_stories import (
-                TikTokStoriesAdapter, stories_from_config)
 
             _tt_enabled, _tt_per_video = comments_from_config(cfg)
             if _tt_enabled:
@@ -161,32 +192,6 @@ def _run_sweep() -> int:
                 adapters.append(TikTokCommentsAdapter(
                     videos=videos_from_clip_packets(_clip_rows),
                     max_comments_per_video=_tt_per_video))
-            if stories_from_config(cfg):
-                _tt_handles = [
-                    h.strip().lstrip("@")
-                    for h in cfg.get("tiktok", "handles",
-                                     fallback="").split(",")
-                    if h.strip()]
-                adapters.append(TikTokStoriesAdapter(
-                    handles=_tt_handles or None))
-        # IG/FB stories (Bushra's pick, 2026-12-06): the isolated
-        # read-only session is resolved once from config ([sessions]
-        # storage_state under the data dir) and passed to both
-        # builders; None when the file does not exist yet, so the
-        # adapters keep their anonymous behaviour until the human
-        # one-time login creates it (see
-        # slices/s02_sweep/create_session.py). The sweep itself never
-        # logs in and never writes the session file.
-        from s02_sweep.sessions import session_state_from_config
-        from s02_sweep.stories import (
-            build_facebook_stories_adapters,
-            build_instagram_stories_adapters)
-
-        _stories_session = session_state_from_config(cfg, base)
-        adapters += build_instagram_stories_adapters(
-            cfg, session_state=_stories_session)
-        adapters += build_facebook_stories_adapters(
-            cfg, session_state=_stories_session)
     # Sweep caps come from config.ini [sweep] (defaults match the
     # SweepRunner defaults) so the total budget grows with the feed set
     # instead of starving later feeds on a fresh dir.
