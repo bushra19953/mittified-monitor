@@ -115,7 +115,7 @@ max_comments_per_video = 50
 # Empty means "no mirror configured — fall back to the bookmark queue".
 # youtube entries are channel RSS feeds:
 #   https://www.youtube.com/feeds/videos.xml?channel_id=<CHANNEL_ID>
-youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q, https://www.youtube.com/feeds/videos.xml?channel_id=UCw5z1bEMXv7uVyQ0gZ5VVJg
+youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q, https://www.youtube.com/feeds/videos.xml?channel_id=UCw5z1bEMXv7uVyQ0gZ5VVJg, https://www.youtube.com/feeds/videos.xml?channel_id=UChIrj5Qb5V-TZIRrk0Df-Uw, https://www.youtube.com/feeds/videos.xml?channel_id=UC08VZNOIQjGzk1Ws1dyGMqQ, https://www.youtube.com/feeds/videos.xml?channel_id=UC4NQ7dQ171deDBPGAs24CEA, https://www.youtube.com/feeds/videos.xml?channel_id=UC-awjwg4N6lWu1TSK1ostjQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCz0M2pV4jOUUQ88lOd2q08A, https://www.youtube.com/feeds/videos.xml?channel_id=UCAkywuuTOfDvVduDL-zdAmw, https://www.youtube.com/feeds/videos.xml?channel_id=UC7PiGuV-3D9WLCYrvQjYTYQ, https://www.youtube.com/feeds/videos.xml?channel_id=UC_c-RTowPbIlzMkIa_O7s6Q
 # Third feed (Soomro Says): channel ID UCLQgDsN2g0xm2ZM1vUIEg2Q,
 # verified live 2026-12-06 — feed title "Soomro Says", latest video
 # 2026-11-30 ("INDIAN AND PAKISTANI STREAMERS SHOCKED ON HORAA
@@ -124,11 +124,25 @@ youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68Ua
 # UCw5z1bEMXv7uVyQ0gZ5VVJg, verified live 2026-12-07 — feed title
 # "Awesamo Family", latest "SAMO UNFILTERED | Full Standup Comedy
 # Special" (2026-08-27).
-instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, sistrology, ikhlas.ahmed, rajab.butt94, nadia.hussain, shehrmaindihat, ukhano, rahimpardesi, badlaabrother, ganjiswag, syedfahad, shahveerjafry, zulqarnainsikandar, mittified, soomrosays, majidkhancbm, jannatmirza_
+# Round 2 (2026-12-07, all RSS-verified live the same day):
+# Shahveer Jafry UChIrj5Qb5V-TZIRrk0Df-Uw (latest 2026-12-06),
+# Zulqarnain Sikandar UC08VZNOIQjGzk1Ws1dyGMqQ (2026-12-05),
+# Ukhano UC4NQ7dQ171deDBPGAs24CEA (2026-11-27), Rahim Pardesi
+# UC-awjwg4N6lWu1TSK1ostjQ (2026-10-24), Maaz Safder World
+# UCz0M2pV4jOUUQ88lOd2q08A (2026-12-06), Ali Gul Pir
+# UCAkywuuTOfDvVduDL-zdAmw (2026-12-04), Thugs of Pakistan
+# UC7PiGuV-3D9WLCYrvQjYTYQ (2026-11-29), Ducky Bhai
+# UC_c-RTowPbIlzMkIa_O7s6Q (2026-11-28). Desi Youtuberz was
+# rejected: RSS latest 2025-01-14 (dormant).
+instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, sistrology, ikhlas.ahmed, rajab.butt94, nadia.hussain, shehrmaindihat, ukhano, rahimpardesi, badlaabrother, ganjiswag, syedfahad, shahveerjafry, zulqarnainsikandar, mittified, soomrosays, majidkhancbm, jannatmirza_, tabishhashmi
 # Added 2026-12-07 (all verified live via instagrapi user_info):
 # mittified (Mittified Pakistan, 33k), soomrosays (Soomro Says,
 # 2.4k), majidkhancbm (Majid Khan, 176k), jannatmirza_ (Jannat
 # Mirza, 6.3M). Userids pre-filled in sessions/instagram_userids.json.
+# Round 2 (2026-12-07): tabishhashmi (Tabish Ahmed Hashmi, 841k,
+# 329 media, public). Rejected the same day: aroobjatoi and
+# aligulpir (handles held by tiny 100-follower accounts, not the
+# real creators), shehzadghias (private, 29 followers).
 news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
 x =
 facebook =
