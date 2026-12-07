@@ -1596,6 +1596,14 @@ def build_facebook_stories_adapters(config, opener=None,
     login-blocked anonymously (see module docstring) — the adapter
     can only record presence (``live_buckets``), never packets,
     until the session file exists.
+
+    A session is only an FB session when it carries a facebook.com
+    cookie: the sweep passes the one resolved session file to both
+    builders, and the Instagram file carries no FB cookies — handing
+    it to this adapter made it take the Playwright session path and
+    fail the whole surface ("session browser unavailable") instead
+    of running anonymously (proven live 2026-12-07). With no FB
+    cookie the adapter is built anonymous, presence-only.
     """
     try:
         from facebook import pages_from_config
@@ -1605,7 +1613,29 @@ def build_facebook_stories_adapters(config, opener=None,
     pages = pages_from_config(config)
     if not pages:
         return []
+    # A session is only an FB session when it carries a facebook.com
+    # cookie: the sweep passes the one resolved session file to both
+    # builders, and the Instagram file carries no FB cookies — handing
+    # it to this adapter made it take the Playwright session path and
+    # fail the whole surface ("session browser unavailable") instead
+    # of running anonymously (proven live 2026-12-07). With no FB
+    # cookie the adapter is built anonymous, presence-only. A path
+    # string is passed through untouched: the adapter loads it (and
+    # raises loudly when broken) — the cookie check needs a loaded
+    # state.
+    fb_session = None
+    if session_state is not None:
+        if isinstance(session_state, str):
+            fb_session = session_state
+        else:
+            try:
+                has_fb = bool(session_state.cookies_for_domain(
+                    "facebook.com"))
+            except Exception:
+                has_fb = False
+            if has_fb:
+                fb_session = session_state
     return [FacebookStoriesAdapter(pages, opener=opener,
-                                   session_state=session_state,
+                                   session_state=fb_session,
                                    browser=browser,
                                    browser_factory=browser_factory)]

@@ -362,7 +362,7 @@ def test_build_facebook_stories_adapters_reads_pages_key():
 
 # --- logged-in session plumbing (Bushra's pick, 2026-12-06) -----------
 
-def _write_session_state(tmp_path, username=None):
+def _write_session_state(tmp_path, username=None, extra_cookies=None):
     """Fake storage_state.json (fake cookie values only)."""
     path = tmp_path / "storage_state.json"
     data = {
@@ -373,10 +373,17 @@ def _write_session_state(tmp_path, username=None):
         ],
         "origins": [],
     }
+    for cookie in (extra_cookies or []):
+        data["cookies"].append(dict(cookie))
     if username is not None:
         data["username"] = username
     path.write_text(json.dumps(data), encoding="utf-8")
     return str(path)
+
+
+_FB_COOKIE = {"name": "c_user", "value": "fixture-fb-user",
+              "domain": ".facebook.com", "path": "/",
+              "expires": -1, "secure": True, "httpOnly": True}
 
 
 class CountingFakeStoriesLoader(FakeStoriesLoader):
@@ -744,10 +751,37 @@ def test_builders_pass_session_state_through(tmp_path):
         FakeConfig({("mirrors", "instagram"): "mittified"}),
         session_state=state)
     assert len(ig) == 1 and ig[0].session_mode == "session"
+    # An Instagram-only session is NOT a Facebook session: the FB
+    # builder drops it and stays anonymous instead of taking the
+    # Playwright session path and failing the surface (live 2026-12-07).
     fb = build_facebook_stories_adapters(
         FakeConfig({("facebook", "pages"): "duckybhaivlogs"}),
         session_state=state)
-    assert len(fb) == 1 and fb[0].session_mode == "session"
+    assert len(fb) == 1 and fb[0].session_mode == "anonymous"
+    # A session that DOES carry a facebook.com cookie stays a session.
+    fb_state = load_session_state(_write_session_state(
+        tmp_path, extra_cookies=[_FB_COOKIE]))
+    fb2 = build_facebook_stories_adapters(
+        FakeConfig({("facebook", "pages"): "duckybhaivlogs"}),
+        session_state=fb_state)
+    assert len(fb2) == 1 and fb2[0].session_mode == "session"
+
+
+def test_facebook_builder_with_instagram_session_polls_anonymous(
+        tmp_path):
+    # The builder drops the foreign session, so the adapter polls
+    # with its plain opener and never touches Playwright.
+    state = load_session_state(_write_session_state(tmp_path))
+    fb = build_facebook_stories_adapters(
+        FakeConfig({("facebook", "pages"): "duckybhaivlogs"}),
+        opener=lambda url: FB_EMPTY_BUCKET_HTML,
+        session_state=state)
+    assert len(fb) == 1
+    adapter = fb[0]
+    assert adapter.session_mode == "anonymous"
+    assert adapter.poll(FakeCtx()) == []
+    assert adapter.halted is False
+    assert adapter.empty_buckets == ["duckybhaivlogs"]
     # No session -> anonymous, unchanged behaviour.
     ig_anon = build_instagram_stories_adapters(
         FakeConfig({("mirrors", "instagram"): "mittified"}))
