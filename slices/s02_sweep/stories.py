@@ -184,6 +184,7 @@ import hashlib
 import json
 import re
 import time
+from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
@@ -464,6 +465,77 @@ class _ResolvedProfile:
         self.is_private = bool(is_private)
 
 
+def _userid_cache_path(session_state):
+    """Cache file beside the session file, or None.
+
+    The cache lives next to the storage-state file (git-ignored
+    with data_live/) so no new plumbing is needed: the loader
+    already knows the session file's path.
+    """
+    path = getattr(session_state, "path", None)
+    if not path:
+        return None
+    try:
+        return str(Path(path).parent / "instagram_userids.json")
+    except Exception:
+        return None
+
+
+def _load_userid_cache(path):
+    """handle -> {"userid", "is_private", "resolved_at"} from disk.
+
+    Bad entries are dropped, never trusted: only a numeric
+    userid survives. Missing / unreadable file -> {}.
+    """
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for handle, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        uid = str(entry.get("userid") or "").strip()
+        if uid.isdigit():
+            out[str(handle).lower()] = {
+                "userid": uid,
+                "is_private": bool(entry.get("is_private")),
+                "resolved_at": str(entry.get("resolved_at") or ""),
+            }
+    return out
+
+
+def _save_userid_cache(path, mapping) -> bool:
+    """Persist the userid cache (atomic tmp + rename).
+
+    Best-effort: False when there is no path or the write fails;
+    a failed write never breaks a poll.
+    """
+    if not path:
+        return False
+    try:
+        payload = {
+            handle: {
+                "userid": entry["userid"],
+                "is_private": bool(entry.get("is_private")),
+                "resolved_at": str(entry.get("resolved_at") or ""),
+            }
+            for handle, entry in sorted(mapping.items())
+        }
+        tmp = str(Path(path).with_suffix(".json.tmp"))
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+        Path(tmp).replace(path)
+        return True
+    except Exception:
+        return False
+
+
 def _iso(value) -> str:
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
@@ -707,6 +779,16 @@ class _RealStoriesLoader:
     (same session cookies, Instagram iOS app headers; verified live:
     status ok). Without a session it still delegates to instaloader
     and raises LoginRequiredException, unchanged.
+
+    Userid cache (2026-12-07): a handle's numeric id never
+    changes, so :meth:`profile` resolves it ONCE and stores it in
+    ``instagram_userids.json`` beside the session file. After the
+    cache is filled, a sweep makes ZERO profile requests — only
+    story fetches. That is the efficient path: the profile
+    endpoints are what Instagram throttles (429 / spam-flagged),
+    while the story endpoints keep answering even for a flagged
+    session, so a cached id keeps stories flowing when lookups
+    are blocked.
     """
 
     def __init__(self, base, session_state=None):
@@ -714,6 +796,10 @@ class _RealStoriesLoader:
         self._instaloader = None
         self._session_state = session_state
         self._session_applied = False
+        # handle -> {"userid", "is_private", "resolved_at"}.
+        self._userid_cache_path = _userid_cache_path(session_state)
+        self._userid_cache = _load_userid_cache(
+            self._userid_cache_path)
         # (lsd, dtsg) page tokens for the Polaris POST, fetched
         # lazily from the session home page and cached; cleared
         # when a Polaris call comes back unusable (tokens rotate).
@@ -723,19 +809,25 @@ class _RealStoriesLoader:
         self._fallback_notes = []
 
     def profile(self, username: str):
-        """instaloader profile, with session fallbacks.
+        """instaloader profile, with cache + session fallbacks.
 
-        instaloader's profile fetch is the step the current
-        Instagram throttle breaks first (AbortDownload /
-        LoginRequired while the session itself is alive). When it
-        raises and a session is applied, resolve the userid from
-        the session's own surfaces instead (profile-page route,
-        web_profile_info, topsearch, in that order); the original
-        exception propagates when every fallback fails, so the
-        adapter sees the same failure mode as before.
+        The cache is checked first: a handle's numeric id never
+        changes, so a cached id means zero profile requests. On
+        a miss, instaloader resolves it, then the session
+        fallbacks (profile-page route, web_profile_info,
+        topsearch); every success is cached. The original
+        exception propagates only when nothing resolves.
         """
+        cached = self._userid_cache.get(username.lower())
+        if cached is not None:
+            return _ResolvedProfile(cached["userid"],
+                                    cached.get("is_private", False))
         try:
-            return self._base.profile(username)
+            profile = self._base.profile(username)
+            self._remember_userid(
+                username, getattr(profile, "userid", None),
+                getattr(profile, "is_private", False))
+            return profile
         except Exception:
             if not self._session_applied:
                 raise
@@ -743,7 +835,32 @@ class _RealStoriesLoader:
             if resolved is None:
                 raise
             userid, is_private = resolved
+            self._remember_userid(username, userid, is_private)
             return _ResolvedProfile(userid, is_private)
+
+    def _remember_userid(self, username, userid, is_private=False):
+        """Cache one resolution and persist the file.
+
+        Never the session's own id for another handle (the
+        viewer-id trap). Best-effort: a failed write never
+        breaks the poll.
+        """
+        uid = str(userid or "").strip()
+        if not uid or not uid.isdigit():
+            return
+        own_uid = self._session_uid()
+        session_name = (
+            getattr(self._session_state, "username", None) or ""
+        ).lower()
+        if uid == own_uid and username.lower() != session_name:
+            return
+        self._userid_cache[username.lower()] = {
+            "userid": uid,
+            "is_private": bool(is_private),
+            "resolved_at": utcnow(),
+        }
+        _save_userid_cache(self._userid_cache_path,
+                           self._userid_cache)
 
     def _ensure_instaloader(self):
         import instaloader

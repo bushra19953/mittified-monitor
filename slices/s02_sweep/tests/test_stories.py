@@ -34,7 +34,9 @@ from stories import (
     InstagramStoriesAdapter,
     _RealStoriesLoader,
     _decode_story_id,
+    _load_userid_cache,
     _profile_id_from_page,
+    _save_userid_cache,
     build_facebook_stories_adapters,
     build_instagram_stories_adapters,
     extract_facebook_story_bucket,
@@ -1024,8 +1026,21 @@ class _RaisingBase:
         raise self._exc
 
 
+class _ReturningBase:
+    """Base whose profile() returns a fixed profile object."""
+
+    def __init__(self, userid, is_private=False):
+        self._userid = userid
+        self._is_private = is_private
+        self.calls = []
+
+    def profile(self, username):
+        self.calls.append(username)
+        return FakeProfile(self._userid, self._is_private)
+
+
 def _profile_loader(tmp_path, routes, username="fixture-handle",
-                    cookies=None):
+                    cookies=None, base=None):
     data = {
         "cookies": [
             {"name": "sessionid", "value": "fixture-sessionid",
@@ -1044,12 +1059,19 @@ def _profile_loader(tmp_path, routes, username="fixture-handle",
     path.write_text(json.dumps(data), encoding="utf-8")
     state = load_session_state(str(path))
     real = _RealStoriesLoader(
-        _RaisingBase(ConnectionException("profile blocked")),
+        base if base is not None else _RaisingBase(
+            ConnectionException("profile blocked")),
         session_state=state)
     assert real.apply_session() >= 1
     fake = FakeChainSession(routes)
     real._instaloader.context._session = fake
     return real, fake
+
+
+def _write_userid_cache(tmp_path, mapping):
+    path = tmp_path / "instagram_userids.json"
+    path.write_text(json.dumps(mapping), encoding="utf-8")
+    return str(path)
 
 
 def test_profile_falls_back_to_session_page_route(tmp_path):
@@ -1111,3 +1133,97 @@ def test_profile_re_raises_when_all_resolution_fails(tmp_path):
     ])
     with pytest.raises(ConnectionException, match="profile blocked"):
         real.profile("somehandle")
+
+
+# --- userid cache (2026-12-07) --------------------------------------
+#
+# A handle's numeric id never changes: resolve it once, store it
+# beside the session file, and never hit the profile endpoints
+# again. The lookups are what Instagram throttles; the story
+# endpoints keep answering even for a flagged session.
+
+def test_profile_uses_cached_userid_without_network(tmp_path):
+    _write_userid_cache(tmp_path, {
+        "somehandle": {"userid": "555", "is_private": False,
+                       "resolved_at": "2026-12-07T00:00:00+00:00"}})
+    real, fake = _profile_loader(tmp_path, [])
+    profile = real.profile("somehandle")
+    assert profile.userid == "555"
+    assert profile.is_private is False
+    assert fake.calls == []  # base never called, no HTTP at all
+
+
+def test_profile_caches_base_resolution_and_persists(tmp_path):
+    base = _ReturningBase(666)
+    real, _fake = _profile_loader(tmp_path, [], base=base)
+    assert real.profile("somehandle").userid == 666
+    assert base.calls == ["somehandle"]
+    # The file on disk now carries it: a fresh loader (whose base
+    # always raises) still resolves from the cache alone.
+    saved = json.loads(
+        (tmp_path / "instagram_userids.json").read_text(
+            encoding="utf-8"))
+    assert saved["somehandle"]["userid"] == "666"
+    real2, fake2 = _profile_loader(tmp_path, [])
+    assert real2.profile("somehandle").userid == "666"
+    assert fake2.calls == []
+
+
+def test_profile_caches_fallback_resolution(tmp_path):
+    real, _fake = _profile_loader(tmp_path, [
+        ("instagram.com/somehandle/",
+         FakeChainResponse(200, None, text=_PROFILE_PAGE_HTML)),
+    ])
+    assert real.profile("somehandle").userid == "555"
+    saved = json.loads(
+        (tmp_path / "instagram_userids.json").read_text(
+            encoding="utf-8"))
+    assert saved["somehandle"]["userid"] == "555"
+
+
+def test_profile_never_caches_session_own_uid_for_other_handle(
+        tmp_path):
+    own_uid_html = (
+        '<html><script type="application/json">'
+        '{"page_logging":{"name":"ProfilePage","params":'
+        '{"username":"other","profile_id":"999"}}}'
+        '</script></html>')
+    real, _fake = _profile_loader(
+        tmp_path, [
+            ("instagram.com/other/",
+             FakeChainResponse(200, None, text=own_uid_html)),
+            ("web_profile_info",
+             FakeChainResponse(200, {"data": {"user": {
+                 "id": "555", "username": "other",
+                 "is_private": False}}})),
+        ],
+        cookies={"ds_user_id": "999"})
+    assert real.profile("other").userid == "555"
+    saved = json.loads(
+        (tmp_path / "instagram_userids.json").read_text(
+            encoding="utf-8"))
+    assert saved["other"]["userid"] == "555"
+    assert "999" not in {v["userid"] for v in saved.values()}
+
+
+def test_userid_cache_load_ignores_bad_entries(tmp_path):
+    path = _write_userid_cache(tmp_path, {
+        "good": {"userid": "111", "is_private": False},
+        "bad-id": {"userid": "not-a-number"},
+        "empty": {"userid": ""},
+        "not-a-dict": "555",
+    })
+    loaded = _load_userid_cache(path)
+    assert list(loaded) == ["good"]
+    assert loaded["good"]["userid"] == "111"
+    assert _load_userid_cache(str(tmp_path / "missing.json")) == {}
+    assert _load_userid_cache(None) == {}
+
+
+def test_userid_cache_save_roundtrip(tmp_path):
+    path = str(tmp_path / "instagram_userids.json")
+    assert _save_userid_cache(path, {
+        "SomeHandle": {"userid": "222", "is_private": True,
+                       "resolved_at": "2026-12-07T00:00:00+00:00"}})
+    assert _load_userid_cache(path)["somehandle"]["userid"] == "222"
+    assert _save_userid_cache(None, {}) is False
