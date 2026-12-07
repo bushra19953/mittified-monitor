@@ -115,12 +115,20 @@ max_comments_per_video = 50
 # Empty means "no mirror configured — fall back to the bookmark queue".
 # youtube entries are channel RSS feeds:
 #   https://www.youtube.com/feeds/videos.xml?channel_id=<CHANNEL_ID>
-youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q
+youtube = https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g, https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ, https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q, https://www.youtube.com/feeds/videos.xml?channel_id=UCw5z1bEMXv7uVyQ0gZ5VVJg
 # Third feed (Soomro Says): channel ID UCLQgDsN2g0xm2ZM1vUIEg2Q,
 # verified live 2026-12-06 — feed title "Soomro Says", latest video
 # 2026-11-30 ("INDIAN AND PAKISTANI STREAMERS SHOCKED ON HORAA
 # ESPORTS ELIMINATION").
-instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, sistrology, ikhlas.ahmed, rajab.butt94, nadia.hussain, shehrmaindihat, ukhano, rahimpardesi, badlaabrother, ganjiswag, syedfahad, shahveerjafry, zulqarnainsikandar
+# Fourth feed (Awesamo Family = Raza Samo): channel ID
+# UCw5z1bEMXv7uVyQ0gZ5VVJg, verified live 2026-12-07 — feed title
+# "Awesamo Family", latest "SAMO UNFILTERED | Full Standup Comedy
+# Special" (2026-08-27).
+instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, sistrology, ikhlas.ahmed, rajab.butt94, nadia.hussain, shehrmaindihat, ukhano, rahimpardesi, badlaabrother, ganjiswag, syedfahad, shahveerjafry, zulqarnainsikandar, mittified, soomrosays, majidkhancbm, jannatmirza_
+# Added 2026-12-07 (all verified live via instagrapi user_info):
+# mittified (Mittified Pakistan, 33k), soomrosays (Soomro Says,
+# 2.4k), majidkhancbm (Majid Khan, 176k), jannatmirza_ (Jannat
+# Mirza, 6.3M). Userids pre-filled in sessions/instagram_userids.json.
 news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
 x =
 facebook =

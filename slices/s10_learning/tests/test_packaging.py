@@ -188,17 +188,20 @@ def test_shipped_defaults_are_the_real_feed_list():
         "youtube", "instagram", "news", "x", "facebook", "tiktok",
         "reddit", "podcasts",
     ]
-    # 3 YouTube mirrors since the Soomro Says feed (UCLQgDsN2g0xm2ZM1vUIEg2Q,
-    # verified live 2026-12-06) joined Mittified + Khabri 2.0 in config.py.
-    assert len(cfg_list(cfg, "mirrors", "youtube")) == 3
-    # 17 IG handles (second-brain starter roster, verified corpus
-    # handles, seeded 2026-12-06) — was 3 before the seed landed.
+    # 4 YouTube mirrors since the Awesamo Family / Raza Samo feed
+    # (UCw5z1bEMXv7uVyQ0gZ5VVJg, verified live 2026-12-07) joined
+    # Mittified + Khabri 2.0 + Soomro Says in config.py.
+    assert len(cfg_list(cfg, "mirrors", "youtube")) == 4
+    # 21 IG handles: the 17-handle second-brain starter roster
+    # (seeded 2026-12-06) plus mittified, soomrosays, majidkhancbm,
+    # jannatmirza_ (all verified live 2026-12-07).
     assert cfg_list(cfg, "mirrors", "instagram") == [
         "duckybhai", "shahmeershah", "irfanjunejo", "maazsafder",
         "maazsafderworld", "sistrology", "ikhlas.ahmed", "rajab.butt94",
         "nadia.hussain", "shehrmaindihat", "ukhano", "rahimpardesi",
         "badlaabrother", "ganjiswag", "syedfahad", "shahveerjafry",
-        "zulqarnainsikandar"]
+        "zulqarnainsikandar", "mittified", "soomrosays", "majidkhancbm",
+        "jannatmirza_"]
     assert cfg_list(cfg, "mirrors", "reddit") == ["Pakistan", "PAK", "Karachi"]
     assert len(cfg_list(cfg, "mirrors", "podcasts")) == 3
     assert cfg_list(cfg, "mirrors", "news")[0].startswith(

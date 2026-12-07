@@ -79,12 +79,15 @@ def test_cfg_list_empty_value():
     cfg = default_config()
     # The shipped defaults now carry the REAL verified YouTube feeds
     # (Mittified + Khabri 2.0 + Soomro Says channel RSS — the third
-    # feed, UCLQgDsN2g0xm2ZM1vUIEg2Q, was verified live 2026-12-06);
-    # an explicitly empty value still parses as [].
+    # feed, UCLQgDsN2g0xm2ZM1vUIEg2Q, was verified live 2026-12-06;
+    # the fourth, Awesamo Family / Raza Samo UCw5z1bEMXv7uVyQ0gZ5VVJg,
+    # was verified live 2026-12-07); an explicitly empty value
+    # still parses as [].
     assert cfg_list(cfg, "mirrors", "youtube") == [
         "https://www.youtube.com/feeds/videos.xml?channel_id=UCR0Myphu-wGUk68UaJgQ71g",
         "https://www.youtube.com/feeds/videos.xml?channel_id=UCud90kujwIuVfxWUhzegBrQ",
         "https://www.youtube.com/feeds/videos.xml?channel_id=UCLQgDsN2g0xm2ZM1vUIEg2Q",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCw5z1bEMXv7uVyQ0gZ5VVJg",
     ]
     assert cfg_list(cfg, "mirrors", "x") == []
     cfg.set("mirrors", "youtube", "")
