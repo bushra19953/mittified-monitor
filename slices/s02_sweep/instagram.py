@@ -61,6 +61,62 @@ from datetime import datetime, timezone
 
 from mittified_monitor.core.models import AssetPacket, utcnow
 
+# instaloader is optional for the adapter's tests (fake loaders run
+# offline), so the import is guarded — the fail-fast rate controller
+# below exists only when the library is installed.
+try:
+    import instaloader as _instaloader
+except ImportError:  # pragma: no cover - installed in practice
+    _instaloader = None
+
+# Fail-fast cap for instaloader's rate-limit waits (seconds). A 429
+# backoff longer than this is never worth sleeping out inside a sweep:
+# the surface is throttled, the adapter trips its circuit breaker, and
+# the sweep moves on. instaloader's default RateController sleeps the
+# computed wait uncapped (~592s for the 'other' bucket, ~1620s for
+# 'iphone' after a bunched burst — proven by computation 2026-12-08),
+# and get_json retries 3 attempts, so one throttled profile call
+# stalled the 2026-12-08 evening sweep 25+ min at zero CPU (Reddit
+# done 12:41 UTC, process killed, still inside the Instagram posts
+# adapter). The sweep's 900s budget is checked only BETWEEN adapters,
+# so it can never fire mid-poll — this cap is what bounds the poll.
+FAIL_FAST_RATE_WAIT_CAP_S = 60.0
+# Per-request socket timeout for instaloader (default 300s): a stalled
+# TCP read fails in 30s instead of 5 min per attempt.
+INSTALOADER_REQUEST_TIMEOUT_S = 30.0
+
+
+if _instaloader is not None:
+    class FailFastRateController(_instaloader.RateController):
+        """Rate controller that fails fast instead of sleeping out a throttle.
+
+        Subclasses instaloader.RateController and overrides only
+        ``sleep`` — the single choke point for both
+        ``handle_429`` and ``wait_before_query``. Waits within the
+        cap sleep normally; a longer computed wait raises
+        ``TooManyRequestsException`` (matched by name by the
+        adapters' circuit-breaker checks, and by
+        ``sessions.is_halt_exception`` via the "rate limit (429)"
+        text), so the poll ends in seconds instead of stalling
+        the sweep for tens of minutes at zero CPU.
+        """
+
+        def __init__(self, context,
+                     max_wait_s: float = FAIL_FAST_RATE_WAIT_CAP_S):
+            super().__init__(context)
+            self.max_wait_s = float(max_wait_s)
+
+        def sleep(self, secs: float) -> None:
+            if secs > self.max_wait_s:
+                raise _instaloader.TooManyRequestsException(
+                    "instagram rate limit (429): computed wait "
+                    f"{secs:.0f}s exceeds fail-fast cap "
+                    f"{self.max_wait_s:.0f}s — session throttled, "
+                    "failing fast instead of sleeping")
+            super().sleep(secs)
+else:  # pragma: no cover - installed in practice
+    FailFastRateController = None  # type: ignore[assignment]
+
 # Handles verified public + live-fetchable anonymously on 2026-12-06.
 # Kept as the documented default set; the config key is authoritative
 # at runtime (build_instagram_adapters) — add a handle here only after
@@ -129,6 +185,12 @@ class InstaloaderLoader:
     def __init__(self):
         import instaloader
 
+        # Fail-fast on a throttled session (2026-12-08): the default
+        # rate controller sleeps out a 429 backoff uncapped (up to
+        # ~27 min) and the default request timeout is 300s per
+        # attempt — one throttled profile call stalled a whole sweep.
+        # The capped controller raises TooManyRequestsException
+        # instead, which the adapter treats as a circuit error.
         self._loader = instaloader.Instaloader(
             download_pictures=False,
             download_videos=False,
@@ -136,6 +198,10 @@ class InstaloaderLoader:
             save_metadata=False,
             compress_json=False,
             quiet=True,
+            request_timeout=INSTALOADER_REQUEST_TIMEOUT_S,
+            rate_controller=(
+                (lambda ctx: FailFastRateController(ctx))
+                if FailFastRateController is not None else None),
         )
         self._module = instaloader
 

@@ -304,14 +304,62 @@ _PAGE_LOGGING_RE = re.compile(
     r'"page_logging".{0,400}?"profile_id"\s*:\s*"?(\d+)"?')
 
 
+def _best_media_url(raw: dict) -> str:
+    """Best downloadable media URL for one story item dict.
+
+    Mobile shape: ``image_versions2.candidates`` / ``video_versions``
+    (each {url, width, height}) — widest wins. Web shape (legacy
+    query): ``display_resources`` / ``video_resources`` ({src,
+    config_width, config_height}) — widest wins. A precomputed
+    ``media_url`` (set by the legacy normalizer) wins outright.
+    "" when the item carries no usable URL — the caller reports
+    that item as skipped, never fabricates a URL.
+    """
+    if not isinstance(raw, dict):
+        return ""
+    pre = str(raw.get("media_url") or "").strip()
+    if pre:
+        return pre
+    is_video = raw.get("media_type") == 2 or bool(raw.get("is_video"))
+
+    def _widest(items, url_key, width_key):
+        best_url, best_w = "", -1
+        for cand in items or []:
+            if not isinstance(cand, dict):
+                continue
+            url = str(cand.get(url_key) or "").strip()
+            try:
+                width = int(cand.get(width_key) or 0)
+            except (TypeError, ValueError):
+                width = 0
+            if url and width >= best_w:
+                best_url, best_w = url, width
+        return best_url
+
+    if is_video:
+        url = _widest(raw.get("video_versions"), "url", "width")
+        if url:
+            return url
+        return _widest(raw.get("video_resources"), "src", "config_width")
+    versions = raw.get("image_versions2")
+    candidates = (versions.get("candidates")
+                  if isinstance(versions, dict) else None)
+    url = _widest(candidates, "url", "width")
+    if url:
+        return url
+    return _widest(raw.get("display_resources"), "src", "config_width")
+
+
 class _MobileStoryItem:
     """Light StoryItem-shaped view of one mobile-API story item dict.
 
     Carries exactly the attributes :func:`storyitem_to_packet`
     reads (mediaid, date_utc, expiring_utc, is_video, shortcode,
-    caption), so the packet mapping is shared with the instaloader
-    path. Mobile item ids are ``<mediaid>_<userid>``; the media id
-    is the part before the underscore.
+    caption), plus ``media_url`` — the best downloadable media URL
+    for the item (widest candidate), so a downloader can fetch the
+    story media without a second request. Mobile item ids are
+    ``<mediaid>_<userid>``; the media id is the part before the
+    underscore.
     """
 
     def __init__(self, raw: dict):
@@ -325,6 +373,7 @@ class _MobileStoryItem:
             datetime.fromtimestamp(expiring, tz=timezone.utc)
             if isinstance(expiring, (int, float)) else None)
         self.is_video = raw.get("media_type") == 2
+        self.media_url = _best_media_url(raw)
         self.shortcode = None
         caption = raw.get("caption")
         if isinstance(caption, dict):
@@ -430,6 +479,7 @@ def legacy_reels_to_stories(data: dict) -> list[_MobileStory]:
                 or raw.get("expiring_at_timestamp"),
                 "media_type": media_type,
                 "caption": raw.get("caption"),
+                "media_url": _best_media_url(raw),
             })
             if item.mediaid:
                 items.append(item)
@@ -866,10 +916,37 @@ class _RealStoriesLoader:
         import instaloader
 
         if self._instaloader is None:
-            self._instaloader = instaloader.Instaloader(
+            # Fail-fast on a throttled session (2026-12-08): same
+            # unbounded 429 sleep as the posts adapter — the default
+            # controller can sleep ~10-27 min per throttled call,
+            # and the sweep budget is checked only between adapters.
+            # Shared with instagram.py; a failed import falls back
+            # to the default controller rather than breaking the
+            # loader (the chain's own 20-30s timeouts still bound
+            # the mobile/Polaris/legacy steps).
+            try:
+                from instagram import (
+                    INSTALOADER_REQUEST_TIMEOUT_S,
+                    FailFastRateController,
+                )
+            except ImportError:
+                try:
+                    from s02_sweep.instagram import (
+                        INSTALOADER_REQUEST_TIMEOUT_S,
+                        FailFastRateController,
+                    )
+                except ImportError:
+                    INSTALOADER_REQUEST_TIMEOUT_S = 30.0
+                    FailFastRateController = None
+            kwargs = dict(
                 download_pictures=False, download_videos=False,
                 download_video_thumbnails=False, save_metadata=False,
-                compress_json=False, quiet=True)
+                compress_json=False, quiet=True,
+                request_timeout=INSTALOADER_REQUEST_TIMEOUT_S)
+            if FailFastRateController is not None:
+                kwargs["rate_controller"] = (
+                    lambda ctx: FailFastRateController(ctx))
+            self._instaloader = instaloader.Instaloader(**kwargs)
         return self._instaloader
 
     def apply_session(self, session_state=None) -> int:

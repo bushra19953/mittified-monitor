@@ -11,11 +11,20 @@ scratch tmp_path dirs, never data_live.
 import configparser
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 from mittified_monitor.core.models import AssetPacket
 from sweep import DEFAULT_PODCAST_MAX_PER_SWEEP, SweepRunner
 
-NOW = "2026-12-01T08:00:00+00:00"
+# Frozen per-run, not per-calendar: the attention window is 7 days
+# from WALL-CLOCK (s05 shift_attention uses datetime.now), so a fixed
+# 2026-12-01 NOW drifted out of the window on 2026-12-08 — the
+# first-break ledger entries aged out, the map lost its "podcasts"
+# entry (podcasts is not in SURFACES), the repeat-pass cap collapsed
+# to 1, and the test failed on the clean baseline too. Keep the
+# fixture 1 day old so it stays in-window forever.
+NOW = (datetime.now(timezone.utc) - timedelta(days=1)).replace(
+    microsecond=0).isoformat()
 
 
 def _read_jsonl(base, name):

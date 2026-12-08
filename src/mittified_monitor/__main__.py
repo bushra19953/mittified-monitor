@@ -334,7 +334,25 @@ def _fail(stage: str, exc: BaseException) -> int:
     return 1
 
 
-def _run_pipeline() -> int:
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mittified_monitor")
+    parser.add_argument("--sweep", action="store_true",
+                        help="run one bounded headless sweep pass")
+    parser.add_argument("--miss-audit", action="store_true",
+                        help="run the weekly miss-audit (task 97)")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="run the end-to-end pipeline: sweep -> graph -> "
+                        "gates -> scoring -> morning queue -> learning")
+    parser.add_argument("--skip-sweep", action="store_true",
+                        help="with --pipeline: skip the sweep stage and "
+                        "rebuild graph/gates/scoring/queue/learning over "
+                        "the packets already saved in the data dir "
+                        "(2026-12-08: recovers a sweep killed mid-pass "
+                        "without re-fetching)")
+    return parser
+
+
+def _run_pipeline(skip_sweep: bool = False) -> int:
     """Run sweep -> graph -> gates -> scoring -> queue -> learning.
 
     Each stage consumes the previous stage's real output files in the
@@ -349,12 +367,20 @@ def _run_pipeline() -> int:
     base = data_dir()
 
     # 1. Sweep — reuse the existing logic, do not duplicate it.
-    try:
-        _run_sweep()
-    except Exception as exc:
-        return _fail("sweep", exc)
-    packets = _store_rows("packets", base)
-    print(f"sweep: packets={len(packets)}")
+    # --skip-sweep rebuilds over the packets already on disk (a sweep
+    # killed mid-pass, e.g. the 2026-12-08 evening run): the graph /
+    # gates / scoring / queue stages below read packets.jsonl as-is.
+    if skip_sweep:
+        packets = _store_rows("packets", base)
+        print(f"sweep: skipped (--skip-sweep), "
+              f"packets={len(packets)} on disk")
+    else:
+        try:
+            _run_sweep()
+        except Exception as exc:
+            return _fail("sweep", exc)
+        packets = _store_rows("packets", base)
+        print(f"sweep: packets={len(packets)}")
 
     # 2. Graph — packets.jsonl -> graph_state snapshots.
     try:
@@ -462,17 +488,10 @@ def _run_pipeline() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="mittified_monitor")
-    parser.add_argument("--sweep", action="store_true",
-                        help="run one bounded headless sweep pass")
-    parser.add_argument("--miss-audit", action="store_true",
-                        help="run the weekly miss-audit (task 97)")
-    parser.add_argument("--pipeline", action="store_true",
-                        help="run the end-to-end pipeline: sweep -> graph -> "
-                        "gates -> scoring -> morning queue -> learning")
+    parser = _build_parser()
     args = parser.parse_args()
     if args.pipeline:
-        return _run_pipeline()
+        return _run_pipeline(skip_sweep=args.skip_sweep)
     if args.sweep:
         return _run_sweep()
     if args.miss_audit:

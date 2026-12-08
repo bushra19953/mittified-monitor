@@ -94,3 +94,21 @@ def test_stories_adapters_run_before_feeds(tmp_path, monkeypatch):
                            "TikTokCommentsAdapter")]
     assert comments, f"no comments adapters built: {names}"
     assert min(comments) > max(feeds), f"comments not last: {names}"
+
+
+def test_pipeline_parser_accepts_skip_sweep():
+    """--skip-sweep rebuilds over saved packets (2026-12-08 recovery).
+
+    A sweep killed mid-pass (the evening run hung in the Instagram
+    posts adapter) leaves fresh packets on disk with the downstream
+    stages never run; the rebuild must be able to run without
+    re-fetching. Parser-level only — the stages themselves are
+    covered by their own slice tests.
+    """
+    parser = main_module._build_parser()
+    args = parser.parse_args(["--pipeline", "--skip-sweep"])
+    assert args.pipeline is True
+    assert args.skip_sweep is True
+    plain = parser.parse_args(["--pipeline"])
+    assert plain.skip_sweep is False
+    assert parser.parse_args(["--sweep"]).skip_sweep is False

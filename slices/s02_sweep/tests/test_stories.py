@@ -538,6 +538,26 @@ def test_real_stories_loader_apply_session_sets_context_username(tmp_path):
     assert real.apply_session() == 0
 
 
+def test_real_stories_loader_wires_fail_fast_controller():
+    """The stories loader's instaloader fails fast on a 429 too.
+
+    Same unbounded 429 sleep as the posts adapter (2026-12-08):
+    ``profile()`` for a cache-miss handle and the anonymous
+    ``get_stories`` path both go through instaloader's ``get_json``.
+    Real Instaloader construction only: no network.
+    """
+    from instagram import (
+        INSTALOADER_REQUEST_TIMEOUT_S,
+        FailFastRateController,
+    )
+
+    real = _RealStoriesLoader(InstaloaderLoader(), session_state=None)
+    loader = real._ensure_instaloader()
+    ctx = loader.context
+    assert ctx.request_timeout == INSTALOADER_REQUEST_TIMEOUT_S
+    assert isinstance(ctx._rate_controller, FailFastRateController)
+
+
 def test_real_stories_loader_apply_session_without_username_raises(tmp_path):
     """A session file with no username is unusable, loudly.
 

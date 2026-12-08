@@ -5,12 +5,18 @@ fake profiles/posts. No real handles, no instaloader calls.
 """
 
 from datetime import datetime, timezone
+from unittest import mock
 
 import pytest
+from instaloader import TooManyRequestsException
 
 from instagram import (
     DEFAULT_HANDLES,
+    FAIL_FAST_RATE_WAIT_CAP_S,
+    INSTALOADER_REQUEST_TIMEOUT_S,
+    FailFastRateController,
     InstaloaderAdapter,
+    InstaloaderLoader,
     build_instagram_adapters,
     post_to_packet,
 )
@@ -232,3 +238,71 @@ def test_build_adapters_empty_config_builds_none():
 
 def test_default_handles_are_the_verified_public_set():
     assert DEFAULT_HANDLES == ("mittified", "duckybhai", "soomrosays")
+
+
+# --- Fail-fast rate controller (2026-12-08 evening sweep) -------------
+#
+# A throttled Profile.from_username stalled the sweep 25+ min at zero
+# CPU: instaloader's default RateController sleeps the computed 429
+# wait uncapped (~592s for the 'other' bucket, ~1620s for 'iphone'
+# after a bunched burst), and get_json retries 3 attempts. These
+# tests prove the capped controller raises instead of sleeping —
+# fake transport only (a seeded timestamp list, a patched time.sleep),
+# no network, no real handles.
+
+def _fake_rate_context():
+    class Ctx:
+        def error(self, *a, **k):
+            pass
+
+        def log(self, *a, **k):
+            pass
+
+    return Ctx()
+
+
+@pytest.mark.skipif(FailFastRateController is None,
+                    reason="instaloader not installed")
+def test_fail_fast_controller_raises_on_long_wait():
+    import time as _time
+
+    controller = FailFastRateController(_fake_rate_context())
+    assert controller.max_wait_s == FAIL_FAST_RATE_WAIT_CAP_S
+    with pytest.raises(TooManyRequestsException):
+        controller.sleep(FAIL_FAST_RATE_WAIT_CAP_S + 1.0)
+    slept = []
+    with mock.patch.object(_time, "sleep", slept.append):
+        controller.sleep(5.0)
+    assert slept == [5.0]
+
+
+@pytest.mark.skipif(FailFastRateController is None,
+                    reason="instaloader not installed")
+def test_fail_fast_controller_handle_429_fails_fast():
+    """A 429 with a bunched request history raises in milliseconds.
+
+    75 requests in the last 60s: the default controller would sleep
+    ~592s here (proven by computation); the capped one must raise
+    without sleeping at all.
+    """
+    import time as _time
+
+    controller = FailFastRateController(_fake_rate_context())
+    now = _time.monotonic()
+    controller._query_timestamps["other"] = [now - i for i in range(75)]
+    start = _time.monotonic()
+    with mock.patch.object(
+            _time, "sleep",
+            side_effect=AssertionError("must not sleep")):
+        with pytest.raises(TooManyRequestsException):
+            controller.handle_429("other")
+    assert _time.monotonic() - start < 2.0
+
+
+@pytest.mark.skipif(FailFastRateController is None,
+                    reason="instaloader not installed")
+def test_loader_wires_fail_fast_controller_and_timeout():
+    loader = InstaloaderLoader()
+    ctx = loader._loader.context
+    assert ctx.request_timeout == INSTALOADER_REQUEST_TIMEOUT_S
+    assert isinstance(ctx._rate_controller, FailFastRateController)
