@@ -103,3 +103,25 @@ def test_cfg_list_empty_value():
     assert cfg_list(cfg, "mirrors", "x") == []
     cfg.set("mirrors", "youtube", "")
     assert cfg_list(cfg, "mirrors", "youtube") == []
+
+
+def test_news_feeds_are_creator_named_only():
+    # Relevance fix (Bushra, 2026-12-08): the broad news queries are
+    # gone — "Pakistani YouTuber", "YouTuber FIR Pakistan" and
+    # "Indian YouTuber arrested" pulled Indian YouTubers, general FIR
+    # stories and podcast politics into the admitted pool. Only
+    # creator-named queries (Ducky Bhai, Rajab Butt) plus the Dawn
+    # home backstop remain; the relevance gate quarantines Dawn's
+    # off-brief items at admission.
+    cfg = default_config()
+    news = cfg_list(cfg, "mirrors", "news")
+    assert len(news) == 3
+    assert news[0].startswith(
+        "https://news.google.com/rss/search?q=Ducky+Bhai")
+    assert news[1].startswith(
+        "https://news.google.com/rss/search?q=Rajab+Butt")
+    assert news[2] == "https://www.dawn.com/feeds/home"
+    joined = " ".join(news)
+    assert "Pakistani+YouTuber" not in joined
+    assert "YouTuber+FIR" not in joined
+    assert "Indian+YouTuber" not in joined

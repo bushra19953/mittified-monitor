@@ -143,7 +143,14 @@ instagram = duckybhai, shahmeershah, irfanjunejo, maazsafder, maazsafderworld, s
 # 329 media, public). Rejected the same day: aroobjatoi and
 # aligulpir (handles held by tiny 100-follower accounts, not the
 # real creators), shehzadghias (private, 29 followers).
-news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Pakistani+YouTuber&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=YouTuber+FIR+Pakistan&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Indian+YouTuber+arrested&hl=en-IN&gl=IN&ceid=IN:en, https://www.dawn.com/feeds/home
+# News queries are creator-named ONLY since the 2026-12-08 relevance
+# fix (Bushra: source accounts, not the generic internet): the broad
+# "Pakistani YouTuber", "YouTuber FIR Pakistan" and "Indian YouTuber
+# arrested" queries were dropped — they pulled Indian YouTubers
+# (Jyoti Malhotra), general FIR stories and podcast politics into the
+# admitted pool. Dawn home stays as the general backstop; the
+# relevance gate quarantines its off-brief items at admission.
+news = https://news.google.com/rss/search?q=Ducky+Bhai&hl=en-PK&gl=PK&ceid=PK:en, https://news.google.com/rss/search?q=Rajab+Butt&hl=en-PK&gl=PK&ceid=PK:en, https://www.dawn.com/feeds/home
 x =
 facebook =
 tiktok =

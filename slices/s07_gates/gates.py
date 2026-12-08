@@ -22,6 +22,13 @@ Gate inventory (name -> what it blocks, fields read, entry points):
   - single_clip_gate     : isolated single-clip outrage with no measurable
                            spillover. Reads: packet_count, platform_count,
                            spillover signals.
+  - relevance_gate       : off-brief story with no tie to a roster creator
+                           (Bushra, 2026-12-08 — source accounts, not the
+                           generic internet). Reads: roster_tie (computed
+                           by the caller from the roster set: lead entities,
+                           normalized title, packet creator_handles).
+                           Not evaluated when no roster is supplied
+                           (roster_tie None) — fixture dirs have no config.
 
 Entry points (all enforce `run_all_gates`):
   - admit_lead(lead, ctx)        -> GateVerdict (mutates lead)
@@ -92,6 +99,15 @@ from .clustering import (
     packet_entities,
 )
 from .normalize import normalize_entity, normalize_tokens
+
+# Source-account relevance (Bushra, 2026-12-08): the roster set and the
+# three-way tie check live in .relevance; the gate itself joins the
+# registry below like every other gate.
+from .relevance import (
+    RELEVANCE_BLOCKED_REASON,
+    lead_roster_match,
+    roster_from_data_dir,
+)
 
 # Entity-graph wiring (second-brain decision, 2026-12-06): the gates
 # stage reads entities from the s03 graph stage's enriched store and
@@ -181,6 +197,14 @@ class GateContext:
     # task 70
     has_primary_receipt: bool = False
     receipt_kinds: list = field(default_factory=list)
+    # relevance gate (Bushra, 2026-12-08): does the lead tie to a roster
+    # creator (entities / normalized title / packet creator_handle)?
+    # None = not evaluated (no roster supplied by the caller) and the
+    # gate passes — the fixture-based tests run on throwaway dirs with
+    # no config and no real handles, so they must keep the old
+    # behaviour; run_gates_stage always supplies the roster when the
+    # data dir has a config.ini. True = tied, False = off-brief.
+    roster_tie: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -280,12 +304,36 @@ def single_clip_gate(ctx: GateContext) -> GateVerdict:
     )
 
 
+def relevance_gate(ctx: GateContext) -> GateVerdict:
+    """Source-account relevance (Bushra, 2026-12-08).
+
+    A lead with no tie to a roster creator is off-brief — the generic
+    internet (an Indian YouTuber, a podcast politics episode, a US-Iran
+    war explainer) never reaches the queue, however well corroborated
+    it is. ``roster_tie is None`` means the caller supplied no roster,
+    so the gate is not evaluated and passes: the fixture tests run on
+    throwaway dirs with no config, and the stage always supplies the
+    roster when the data dir has one. Runs LAST in the registry, so an
+    off-brief rumor with no receipt is still refused for no receipt.
+    """
+    if ctx.roster_tie is None:
+        return GateVerdict(gate="relevance_gate", passed=True)
+    if ctx.roster_tie:
+        return GateVerdict(gate="relevance_gate", passed=True)
+    return GateVerdict(
+        gate="relevance_gate",
+        passed=False,
+        blocked_reason=RELEVANCE_BLOCKED_REASON,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Registry — the single source of truth. Entry points cannot skip a gate
 # because they all call run_all_gates, which iterates this list.
 # ---------------------------------------------------------------------------
 
-GATES = (quarantine_gate, khabri_gap_gate, corroboration_gate, single_clip_gate)
+GATES = (quarantine_gate, khabri_gap_gate, corroboration_gate, single_clip_gate,
+         relevance_gate)
 
 GATE_INVENTORY: dict[str, dict] = {
     "quarantine_gate": {
@@ -306,6 +354,11 @@ GATE_INVENTORY: dict[str, dict] = {
     "single_clip_gate": {
         "blocks": "isolated single-clip outrage with no spillover",
         "reads": ["packet_count", "platform_count", "spillover"],
+        "entry_points": ["admit_lead", "admit_cluster", "greenlit_feed"],
+    },
+    "relevance_gate": {
+        "blocks": "off-brief story with no tie to a roster creator",
+        "reads": ["roster_tie"],
         "entry_points": ["admit_lead", "admit_cluster", "greenlit_feed"],
     },
 }
@@ -354,6 +407,9 @@ def context_from_packets(
     self_claim_only: bool = False,
     corroboration: list | None = None,
     spillover: list | None = None,
+    roster: set[str] | None = None,
+    title: str = "",
+    entities: list | None = None,
 ) -> GateContext:
     """Build a GateContext from a cluster's packets.
 
@@ -386,6 +442,14 @@ def context_from_packets(
             receipt_kinds.append("video")
         elif p.kind == "podcast" and p.source_url:
             receipt_kinds.append("audio")
+    # Relevance (Bushra, 2026-12-08): evaluated only when the caller
+    # supplies a roster — otherwise roster_tie stays None and the gate
+    # passes (see relevance_gate). The title/entities here are the
+    # cluster's; the packets carry their own creator_handles.
+    roster_tie: bool | None = None
+    if roster is not None:
+        roster_tie = bool(lead_roster_match(
+            title=title, entities=entities, packets=packets, roster=roster))
     return GateContext(
         khabri_published=khabri_published,
         gap=gap,
@@ -397,6 +461,7 @@ def context_from_packets(
         spillover=spill,
         has_primary_receipt=bool(receipt_kinds),
         receipt_kinds=sorted(set(receipt_kinds)),
+        roster_tie=roster_tie,
     )
 
 
@@ -410,12 +475,16 @@ def admit_cluster(
     self_claim_only: bool = False,
     corroboration: list | None = None,
     spillover: list | None = None,
+    roster: set[str] | None = None,
 ) -> GateVerdict:
     """Admit one cluster: build the context from its packets, run the gates.
 
     The verdict is returned; callers must act on it (admit_lead /
     greenlit_feed do). There is no path that admits a cluster without
-    running the gates.
+    running the gates. ``roster`` (when given) is the roster-entity set
+    for the relevance gate: the cluster's entities and title (earliest
+    packet's text) plus its packets' creator_handles are checked
+    against it. Without a roster the relevance gate is not evaluated.
     """
     ctx = context_from_packets(
         packets,
@@ -425,6 +494,9 @@ def admit_cluster(
         self_claim_only=self_claim_only,
         corroboration=corroboration,
         spillover=spillover,
+        roster=roster,
+        title=_cluster_title(packets, cluster),
+        entities=list(cluster.entities),
     )
     return run_all_gates(ctx)
 
@@ -966,8 +1038,15 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     cluster, so one lead is written per merged cluster), and runs the
     gates on EVERY cluster via admit_cluster — there is no path that
     admits a cluster without the gates, and every refusal names its
-    blocked_reason. Gates run on the kept origin packets only, so three
-    copies of one clip still count as one clip for the single-clip gate.
+    blocked_reason. Source-account relevance (Bushra, 2026-12-08) runs
+    as the fifth registry gate: a cluster with no tie to a roster
+    creator (lead entities, normalized title, or a packet
+    creator_handle — see s07_gates.relevance) is quarantined as
+    off_brief_no_roster_entity, never deleted; the roster comes from
+    <base>/config.ini, and a data dir without one skips the relevance
+    check (reported as "relevance_roster": null). Gates run on the kept
+    origin packets only, so three copies of one clip still count as one
+    clip for the single-clip gate.
     Clusters of brand-new unknown creators (multi-packet, no member
     carrying any entity beyond its own creator-handle key, all
     creators outside the graph — mergeable only via the text fallback)
@@ -1118,6 +1197,12 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
     packets_with_entities = sum(
         1 for p in packets if packet_entities(p)
     )
+    # Source-account relevance (Bushra, 2026-12-08): the roster set for
+    # this data dir, or None when it has no config.ini (fixture dirs) —
+    # then the relevance gate is not evaluated for this run. The live
+    # data dir always has config.ini. The count is reported in the
+    # result so a missing roster is visible, never silent.
+    roster = roster_from_data_dir(base)
 
     lead_store = JsonlStore("leads", base)
     audit_store = JsonlStore("gated_stories", base)
@@ -1169,9 +1254,12 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         )
         # The authoritative decision — gates run on every cluster.
         verdict = admit_cluster(
-            cluster, members, spillover=spillover_signals)
+            cluster, members, spillover=spillover_signals, roster=roster)
         # Per-gate detail for the audit row (same inputs, same outcome).
-        ctx = context_from_packets(members, spillover=spillover_signals)
+        ctx = context_from_packets(
+            members, spillover=spillover_signals, roster=roster,
+            title=_cluster_title(members, cluster),
+            entities=list(cluster.entities))
         gate_verdicts: dict[str, dict] = {}
         for gate_fn in GATES:
             gate_verdict = gate_fn(ctx)
@@ -1262,4 +1350,7 @@ def run_gates_stage(base: str | None = None, *, rebuild: bool = False) -> dict:
         "spillover_events": len(spillover_events),
         "spillover_event_ids": [e.event_id for e in spillover_events],
         "spillover_clusters": len(spillover_cluster_ids),
+        "relevance_roster": len(roster) if roster is not None else None,
+        "relevance_quarantined": blocked_reasons.get(
+            RELEVANCE_BLOCKED_REASON, 0),
     }

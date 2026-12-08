@@ -210,3 +210,8 @@ def test_shipped_defaults_are_the_real_feed_list():
     assert len(cfg_list(cfg, "mirrors", "podcasts")) == 3
     assert cfg_list(cfg, "mirrors", "news")[0].startswith(
         "https://news.google.com/rss/search?q=Ducky+Bhai")
+    # 3 news feeds since the 2026-12-08 relevance fix (Bushra): the
+    # broad "Pakistani YouTuber", "YouTuber FIR Pakistan" and "Indian
+    # YouTuber arrested" queries were dropped; Ducky Bhai, Rajab Butt
+    # and the Dawn home backstop remain.
+    assert len(cfg_list(cfg, "mirrors", "news")) == 3

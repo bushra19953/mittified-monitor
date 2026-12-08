@@ -123,7 +123,7 @@ def test_audit_rows_record_per_gate_verdicts(tmp_path):
     assert admitted_row["lead_id"] == f"lead-{admitted_id}"
     assert set(admitted_row["gate_verdicts"]) == {
         "quarantine_gate", "khabri_gap_gate", "corroboration_gate",
-        "single_clip_gate"}
+        "single_clip_gate", "relevance_gate"}
     assert all(v["passed"] for v in admitted_row["gate_verdicts"].values())
 
     refused_id = deterministic_cluster_id([
@@ -170,7 +170,8 @@ def test_empty_packets_returns_zeros_and_writes_nothing(tmp_path):
         "probation_candidates": 0, "probation_candidate_clusters": [],
         "creator_identities": 0, "mention_nodes_folded": 0,
         "known_creators": 0, "spillover_events": 0,
-        "spillover_event_ids": [], "spillover_clusters": 0}
+        "spillover_event_ids": [], "spillover_clusters": 0,
+        "relevance_roster": None, "relevance_quarantined": 0}
     assert not os.path.exists(os.path.join(base, "leads.jsonl"))
     assert not os.path.exists(os.path.join(base, "gated_stories.jsonl"))
     assert not os.path.exists(os.path.join(base, "clusters.jsonl"))

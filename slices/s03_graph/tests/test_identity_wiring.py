@@ -12,10 +12,13 @@ from mittified_monitor.core.models import (
     GraphEdge,
     GraphNode,
     to_dict,
+    utcnow,
 )
 from mittified_monitor.core.store import JsonlStore
 from s03_graph.graph import (
+    HALF_LIFE_DAYS,
     LivingGraph,
+    _days_between,
     group_to_canonical_map,
     migrate_nodes_to_identities,
     run_graph_stage,
@@ -214,9 +217,17 @@ def test_stage_migrates_previously_split_store(tmp_path):
         "tiktok": "@ducky_fixture", "instagram": "@ducky_fixture",
         "x": "ducky_fixture"}
     # The merged edge sums to 3.0, then the stage tick decays it over the
-    # hours since the fixture's last bump — so it reads just under 3.0.
+    # days since the fixture's last bump (T0) at the 30-day half-life.
+    # The expected value is computed from T0 and now with the same
+    # decay the stage applies — a fixed floor cannot work: the old
+    # "2.9 < weight" bound expired on 2026-12-08, ~2 days after T0,
+    # as the decay kept running (pre-existing failure, unrelated to
+    # any feature change). The stage's tick and this check run
+    # seconds apart, so a 0.0005 tolerance covers the clock skew.
     merged_weight = graph.edges[("duckyfixture", "Fan Fixture")].weight
-    assert 2.9 < merged_weight <= 3.0
+    days = _days_between(T0, utcnow())
+    expected = round(3.0 * (0.5 ** (days / HALF_LIFE_DAYS)), 4)
+    assert abs(merged_weight - expected) < 0.0005
     # A second run changes nothing: migration is a no-op once merged.
     second = run_graph_stage(base=base)
     assert second["nodes_merged"] == 0

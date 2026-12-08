@@ -33,6 +33,7 @@ def test_registry_lists_every_gate_and_entry_point():
         "khabri_gap_gate",
         "corroboration_gate",
         "single_clip_gate",
+        "relevance_gate",
     ]
     assert set(GATE_INVENTORY) == {g.__name__ for g in GATES}
     for name, entry in GATE_INVENTORY.items():
