@@ -678,6 +678,9 @@ class InstagramStoriesAdapter:
     """
 
     surface = "instagram"
+    # Runner ordering (sweep.py): stories adapters always run first
+    # as a block (ephemeral, 24h) — the priority sort keys on this.
+    stories_first = True
     # Runner dedupe key (sweep.py): the posts adapter's source is the
     # surface name, so the stories adapter needs its own key or the
     # runner would skip it as the same feed — same pattern as
@@ -1487,6 +1490,9 @@ class FacebookStoriesAdapter:
     """
 
     surface = "facebook"
+    # Runner ordering (sweep.py): stories adapters always run first
+    # as a block (ephemeral, 24h) — the priority sort keys on this.
+    stories_first = True
     # Runner dedupe key (sweep.py) — see InstagramStoriesAdapter
     # above; the posts adapter's source is the surface name.
     feed_url = "facebook-stories"

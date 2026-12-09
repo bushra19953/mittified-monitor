@@ -17,8 +17,9 @@ def test_defaults_validate():
     assert validate_config(cfg) == []
     # Defaults are the REAL 8-surface feed list, verified live
     # 2026-12-06 (packaging fix 2026-12-06): reddit + podcasts included.
+    # Order is Bushra's source priority (2026-12-09).
     assert cfg_list(cfg, "sweep", "surfaces") == [
-        "youtube", "instagram", "news", "x", "facebook", "tiktok",
+        "youtube", "instagram", "tiktok", "x", "facebook", "news",
         "reddit", "podcasts",
     ]
     assert cfg.getint("sweep", "max_items_total") == 1000

@@ -79,8 +79,39 @@ except ImportError:
     from s01_foundation.sessions import (
         IsolatedSession, SessionExpired, fallback_plan)
 
-SURFACES = ["youtube", "instagram", "news", "x", "facebook", "tiktok",
+SURFACES = ["youtube", "instagram", "tiktok", "x", "facebook", "news",
             "reddit", "podcasts"]
+
+# Source priority (Bushra's order, 2026-12-09 — corrects the earlier
+# ranking that had news #2): source accounts first, generic internet
+# last. YouTube and Instagram are where the creators live and the
+# story starts; TikTok/X/Facebook are the other roster surfaces; News
+# corroborates but never originates; Reddit is discovery-only;
+# Podcasts are last (45% of the store for 7 admitted leads). The
+# sweep polls adapters in this order, and when the 900s time budget
+# or the total-item budget binds, the lowest-priority surfaces are
+# the ones skipped. Stories (all surfaces) run before this order.
+SURFACE_PRIORITY = list(SURFACES)
+SURFACE_PRIORITY_RANK = {s: i for i, s in enumerate(SURFACE_PRIORITY)}
+
+
+def surface_priority_rank(surface: str) -> int:
+    """Priority rank of a surface (0 = first); unknown surfaces sort last."""
+    return SURFACE_PRIORITY_RANK.get(surface, len(SURFACE_PRIORITY))
+
+
+def sort_adapters_by_priority(adapters):
+    """Stable sort of adapters into Bushra's source-priority order.
+
+    Stable, so adapters of the same surface keep their built order
+    (e.g. the 12 YouTube channel feeds stay in config order, and a
+    comments adapter appended after its surface's feeds stays after
+    them — which is what the comments dependency needs: they read
+    this pass's fresh ids from the store).
+    """
+    return sorted(adapters,
+                  key=lambda a: surface_priority_rank(
+                      getattr(a, "surface", "")))
 
 # BLOCKER 2 (2026-12-06): hard per-sweep podcast intake budget. The real
 # corpus is <2% podcasts, but the live store is ~55% podcasts because 3
@@ -1035,14 +1066,23 @@ class SweepRunner:
         # adapter, so 3 podcast RSS feeds cannot flood the store.
         podcast_accepted = 0
         report.podcast_cap = self.podcast_max_items_per_sweep
-        # Task 48 wiring: when an attention map is in force, fast surfaces
-        # poll first, so they are served before the total-item budget can
-        # starve them. Stable sort keeps the configured order within an
-        # interval tier; with no map the order is unchanged.
-        if self.attention_map:
-            adapters = sorted(
-                adapters,
-                key=lambda a: self.poll_interval_min(a.surface))
+        # Source priority (Bushra, 2026-12-09) + Task 48: adapters run
+        # in priority order — the sort key is (stories-first, surface
+        # rank, attention interval), so a binding time/total budget
+        # cuts the lowest-priority surfaces, never a higher one, and
+        # an attention map can no longer pull a low-priority surface
+        # ahead of a higher-priority one (it used to sort by interval
+        # alone). The interval is only the tiebreak within a surface;
+        # adapters of one surface share an interval, so it is
+        # effectively a stable no-op there. Stories adapters always
+        # stay first as a block (they are ephemeral); the caller
+        # (__main__) orders the stories block by the same priority.
+        adapters = sorted(
+            adapters,
+            key=lambda a: (0 if getattr(a, "stories_first", False) else 1,
+                           surface_priority_rank(
+                               getattr(a, "surface", "")),
+                           self.poll_interval_min(a.surface)))
         # Task 35: pending is a mutable queue, not a fixed for-loop, so a
         # spike detected mid-pass can re-prioritise the surfaces still to
         # poll (linked surfaces jump to the front, spiked surface first).

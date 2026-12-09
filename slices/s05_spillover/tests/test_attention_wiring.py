@@ -117,12 +117,17 @@ def test_sweep_runner_applies_attention_end_to_end(tmp_path):
     assert persisted["tiktok"]["poll_interval_min"] == 20
     assert persisted["youtube"]["poll_interval_min"] == 1440
 
-    # Adapters listed slow-first on purpose: attention must reorder them.
+    # Adapters listed slow-first on purpose. Priority order is primary
+    # now (Bushra, 2026-12-09): the run order is YouTube > Instagram >
+    # TikTok whatever the intervals say — the attention map still sets
+    # each outcome's poll interval and scales the per-surface cap, it
+    # just can no longer pull a low-priority surface ahead of a
+    # higher-priority one.
     adapters = [RecordedSampleAdapter(s, fixtures[s]) for s in
                 ("youtube", "instagram", "tiktok")]
     report = runner.run(adapters, now=NOW)
     assert [o.surface for o in report.outcomes] == [
-        "instagram", "tiktok", "youtube"]
+        "youtube", "instagram", "tiktok"]
     by_surface = {o.surface: o for o in report.outcomes}
     assert by_surface["tiktok"].poll_interval_min == 20
     assert by_surface["instagram"].poll_interval_min == 20

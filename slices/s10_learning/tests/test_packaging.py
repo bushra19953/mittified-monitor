@@ -184,8 +184,9 @@ def test_shipped_defaults_are_the_real_feed_list():
     from config import cfg_list, default_config
 
     cfg = default_config()
+    # Order is Bushra's source priority (2026-12-09).
     assert cfg_list(cfg, "sweep", "surfaces") == [
-        "youtube", "instagram", "news", "x", "facebook", "tiktok",
+        "youtube", "instagram", "tiktok", "x", "facebook", "news",
         "reddit", "podcasts",
     ]
     # 12 YouTube mirrors since the Awesamo Family / Raza Samo feed

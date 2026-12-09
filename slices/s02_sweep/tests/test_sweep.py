@@ -341,3 +341,113 @@ def test_changed_item_same_id_is_not_reingested(tmp_path):
     stored = _read_jsonl(str(tmp_path), "packets")
     assert len(stored) == 2
     assert stored[0]["text"] == "Creator Alpha tries the new format"
+
+
+# --- Source priority (Bushra, 2026-12-09) -------------------------------
+# YouTube > Instagram > TikTok > X > Facebook > News > Reddit >
+# Podcasts. The runner sorts adapters into this order, so a binding
+# budget cuts the lowest-priority surfaces first, and an attention
+# map can no longer pull a low-priority surface ahead of a higher
+# one. Fake clock only: the runner reads time.monotonic() from the
+# sweep module namespace, so the tests replace that binding (the real
+# time module is untouched elsewhere).
+
+import types
+
+import sweep as sweep_module
+from sweep import SURFACE_PRIORITY
+
+
+class _ClockAdapter:
+    """Fake adapter: advances the fake clock on poll, returns no packets."""
+
+    def __init__(self, surface, clock, advance_s=200.0):
+        self.surface = surface
+        self._clock = clock
+        self._advance = advance_s
+
+    def poll(self, ctx):
+        self._clock["t"] += self._advance
+        return []
+
+
+def _fake_clock(monkeypatch, clock):
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock["t"])
+    monkeypatch.setattr(sweep_module, "time", fake_time)
+
+
+def test_binding_time_budget_cuts_lowest_priority_first(tmp_path,
+                                                        monkeypatch):
+    """A binding 900s budget skips news/reddit/podcasts, never YouTube.
+
+    Adapters are handed in REVERSE priority order to prove the runner
+    sorts them: each poll advances the fake clock 200s, so after the
+    first five surfaces the budget is spent and the last three are
+    skipped with "time budget reached".
+    """
+    clock = {"t": 0.0}
+    _fake_clock(monkeypatch, clock)
+    adapters = [_ClockAdapter(s, clock) for s in reversed(SURFACE_PRIORITY)]
+    report = SweepRunner(base=str(tmp_path), time_budget_s=900).run(
+        adapters, now=NOW)
+    served = [o.surface for o in report.outcomes if o.status == "ok"]
+    skipped = [o.surface for o in report.outcomes
+               if o.status == "skipped"]
+    assert served == ["youtube", "instagram", "tiktok", "x", "facebook"]
+    assert skipped == ["news", "reddit", "podcasts"]
+    assert all("time budget reached" in o.reason
+               for o in report.outcomes if o.status == "skipped")
+
+
+def test_attention_map_cannot_reorder_priority(tmp_path):
+    """An attention map favouring podcasts cannot jump it over YouTube.
+
+    Podcasts at a 20-minute interval and YouTube at 1440 used to sort
+    podcasts first (interval-only sort). Priority is primary now; the
+    interval is only the tiebreak within a surface.
+    """
+    attention_map = {
+        "podcasts": {"poll_interval_min": 20, "budget_share": 0.9},
+        "youtube": {"poll_interval_min": 1440, "budget_share": 0.01},
+    }
+    adapters = [_ClockAdapter(s, {"t": 0.0}, advance_s=0.0)
+                for s in reversed(SURFACE_PRIORITY)]
+    report = SweepRunner(base=str(tmp_path),
+                         attention_map=attention_map).run(adapters, now=NOW)
+    assert [o.surface for o in report.outcomes] == SURFACE_PRIORITY
+
+
+def test_stories_adapters_stay_first_under_priority_sort(tmp_path):
+    """Stories adapters sort ahead of every feed, whatever the map says.
+
+    Fake loader/opener only — no network. The IG loader returns a
+    profile and zero stories; the FB opener returns an empty bucket.
+    """
+    from stories import FacebookStoriesAdapter, InstagramStoriesAdapter
+
+    class _FakeProfile:
+        userid = 12345
+        is_private = False
+
+    class _FakeLoader:
+        def profile(self, handle):
+            return _FakeProfile()
+
+        def get_stories(self, userids):
+            return []
+
+    _fb_empty = ('<html><body>"story_bucket":{"nodes":['
+                 '{"should_show_close_friend_badge":false,'
+                 '"id":"111222333444555","first_story_to_show":null}]},'
+                 '"is_additional_profile_plus":true</body></html>')
+    stories = [FacebookStoriesAdapter(opener=lambda url: _fb_empty),
+               InstagramStoriesAdapter(["duckybhai"], loader=_FakeLoader())]
+    feeds = [_ClockAdapter(s, {"t": 0.0}, advance_s=0.0)
+             for s in ("youtube", "podcasts")]
+    report = SweepRunner(base=str(tmp_path)).run(
+        feeds + stories, now=NOW)
+    order = [o.surface for o in report.outcomes]
+    # Stories stay first as a block, ordered by priority within it
+    # (instagram ahead of facebook), then the feeds in priority order.
+    assert order[:2] == ["instagram", "facebook"]
+    assert order[2:] == ["youtube", "podcasts"]

@@ -109,7 +109,10 @@ def test_same_story_second_surface_earns_no_break(tmp_path):
     assert report.first_breaks_recorded == 1
     ledger = _ledger(base)
     assert len(ledger) == 1
-    assert ledger[0]["platform"] == "tiktok"
+    # Priority order decides who polls first (instagram outranks
+    # tiktok), so instagram earns the break; tiktok, second, earns
+    # nothing — the one-break invariant is unchanged.
+    assert ledger[0]["platform"] == "instagram"
 
 
 def test_comment_packets_never_break(tmp_path):

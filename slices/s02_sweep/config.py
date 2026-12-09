@@ -24,8 +24,14 @@ DEFAULTS = """\
 # mirror list that falls back to the fixture smoke pass.
 
 [sweep]
-# Surfaces polled in one bounded pass, in this order.
-surfaces = youtube, instagram, news, x, facebook, tiktok, reddit, podcasts
+# Surfaces polled in one bounded pass, in this order (Bushra's order,
+# 2026-12-09): source accounts first, generic internet last. YouTube
+# and Instagram are where the creators live; TikTok/X/Facebook are the
+# other roster surfaces; News corroborates but never originates;
+# Reddit is discovery-only; Podcasts are last. The sweep code
+# (sweep.py SURFACE_PRIORITY) enforces the same order — keep the two
+# in sync.
+surfaces = youtube, instagram, tiktok, x, facebook, news, reddit, podcasts
 max_items_per_surface = 200
 max_items_total = 1000
 # Hard wall-clock budget for one sweep pass, seconds.

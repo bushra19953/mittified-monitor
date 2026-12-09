@@ -386,6 +386,9 @@ class TikTokStoriesAdapter:
     """
 
     surface = "tiktok"
+    # Runner ordering (sweep.py): stories adapters always run first
+    # as a block (ephemeral, 24h) — the priority sort keys on this.
+    stories_first = True
     feed_url = "tiktok-stories"
 
     def __init__(self, handles=None, max_stories_per_handle: int = 20,

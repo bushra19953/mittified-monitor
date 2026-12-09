@@ -138,12 +138,15 @@ def _run_sweep() -> int:
         # until the human one-time login creates it (see
         # slices/s02_sweep/create_session.py). The sweep itself never
         # logs in and never writes the session file.
-        # Comments stay AFTER the post/clip adapters (2026-12-06
-        # workstream): the YouTube comments adapter reads this pass's
-        # fresh video ids from the store at poll time (and TikTok
-        # comments reads this pass's clip packets). Reddit comments
-        # run after the runner (collect function, explicit dedupe) —
-        # see below.
+        # Source priority (Bushra, 2026-12-09): the whole adapter list
+        # runs in her order — YouTube > Instagram > TikTok > X >
+        # Facebook > News > Reddit > Podcasts. Comments run right
+        # after their own surface's feeds (the 2026-12-06 dependency
+        # is preserved: the YouTube comments adapter reads this
+        # pass's fresh video ids from the store at poll time, and
+        # TikTok comments reads this pass's clip packets). Reddit
+        # comments run after the runner (collect function, explicit
+        # dedupe) — see below.
         from s02_sweep.sessions import session_state_from_config
         from s02_sweep.stories import (
             build_facebook_stories_adapters,
@@ -166,7 +169,6 @@ def _run_sweep() -> int:
                     if h.strip()]
                 _stories_adapters.append(TikTokStoriesAdapter(
                     handles=_tt_handles or None))
-        adapters[0:0] = _stories_adapters
         from mittified_monitor.core.store import JsonlStore as _JsonlStore
 
         def _cfg_int(section, key, default):
@@ -175,6 +177,21 @@ def _run_sweep() -> int:
             except Exception:
                 return default
 
+        # YouTube community posts (2026-12-09): the channel RSS feeds
+        # never list /post/ items, so the tab is fetched directly
+        # (slices/s02_sweep/youtube_community.py). Channel ids come
+        # from the same [mirrors] youtube feed URLs as the RSS feeds.
+        # Appended BEFORE the comments adapter so the stable priority
+        # sort keeps comments after ALL of YouTube's feeds.
+        from s02_sweep.youtube_community import (
+            YoutubeCommunityAdapter, channels_from_config)
+
+        _community_channels = channels_from_config(cfg)
+        if _community_channels:
+            adapters.append(YoutubeCommunityAdapter(
+                _community_channels,
+                max_posts_per_channel=_cfg_int(
+                    "youtube_community", "max_posts_per_channel", 5)))
         from s02_sweep.youtube_comments import YoutubeCommentsAdapter
 
         adapters.append(YoutubeCommentsAdapter(
@@ -201,6 +218,14 @@ def _run_sweep() -> int:
                     max_comments_per_video=_tt_per_video,
                     max_videos=_cfg_int(
                         "tiktok", "comments_max_videos", 30)))
+        # Order the pass in Bushra's source priority (stable sort, so
+        # a comments adapter appended after its surface's feeds stays
+        # after them). Stories go first as a block, ordered by the
+        # same priority within it (IG > TikTok > FB).
+        from s02_sweep.sweep import sort_adapters_by_priority
+
+        adapters = sort_adapters_by_priority(adapters)
+        adapters[0:0] = sort_adapters_by_priority(_stories_adapters)
     # Sweep caps come from config.ini [sweep] (defaults match the
     # SweepRunner defaults) so the total budget grows with the feed set
     # instead of starving later feeds on a fresh dir.

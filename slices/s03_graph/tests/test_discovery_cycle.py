@@ -75,7 +75,7 @@ def test_sweep_run_honours_40_percent_reservation(tmp_path):
     assert sum(1 for r in rows if r["slot"] == "core") == 6
 
 
-def test_sweep_spike_on_x_reprioritises_linked_surfaces(tmp_path):
+def test_sweep_spike_on_x_finds_linked_surfaces_already_polled(tmp_path):
     base = str(tmp_path)
     _seed_graph_state(base, [GraphNode(
         node_id="multi_fixture", canonical_name="multi_fixture",
@@ -96,16 +96,52 @@ def test_sweep_spike_on_x_reprioritises_linked_surfaces(tmp_path):
     adapters = [RecordedSampleAdapter(s, fixture) for s in
                 ("x", "facebook", "tiktok", "youtube", "instagram")]
     report = runner.run(adapters, now=NOW)
-    # X polled first; the spike moved its linked surfaces (instagram,
-    # youtube) ahead of facebook/tiktok for the rest of the pass.
+    # Priority order (Bushra, 2026-12-09) polls YouTube and Instagram
+    # BEFORE X, so when the X spike lands its linked surfaces have
+    # already run — there is nothing left to pull forward, and no
+    # reprioritisation is recorded. The spike mechanism itself is
+    # unchanged; it now only reorders the not-yet-polled tail.
     assert [o.surface for o in report.outcomes] == [
-        "x", "instagram", "youtube", "facebook", "tiktok"]
+        "youtube", "instagram", "tiktok", "x", "facebook"]
+    assert report.spike_reprioritisations == []
+
+
+def test_sweep_spike_on_tiktok_reprioritises_pending_linked_surfaces(
+        tmp_path):
+    base = str(tmp_path)
+    _seed_graph_state(base, [GraphNode(
+        node_id="multi_fixture", canonical_name="multi_fixture",
+        aliases={"tiktok": "multi_fixture",
+                 "facebook": "multi_fixture",
+                 "youtube": "multi_fixture",
+                 "instagram": "multi_fixture"},
+        subscribers=120_000, state="active")])
+    fixture = os.path.join(base, "fixture.jsonl")
+    _write_fixture(fixture, [
+        # Spike on TikTok: 300k views vs a 50k baseline.
+        _packet("tt1", "multi_fixture", "tiktok", "New clip out now",
+                {"views": 300_000, "baseline_median_views": 50_000}),
+        _packet("fb1", "multi_fixture", "facebook", "Hello", {}),
+        _packet("x1", "x_fixture", "x", "Hello", {}),
+        _packet("yt1", "multi_fixture", "youtube", "New video", {}),
+        _packet("ig1", "multi_fixture", "instagram", "New reel", {}),
+    ])
+    runner = SweepRunner(base=base)
+    adapters = [RecordedSampleAdapter(s, fixture) for s in
+                ("x", "facebook", "tiktok", "youtube", "instagram")]
+    report = runner.run(adapters, now=NOW)
+    # Priority order polls YouTube/Instagram first; the TikTok spike
+    # then pulls its still-pending linked surface (facebook) ahead of
+    # the unlinked X for the rest of the pass.
+    assert [o.surface for o in report.outcomes] == [
+        "youtube", "instagram", "tiktok", "facebook", "x"]
     assert len(report.spike_reprioritisations) == 1
     entry = report.spike_reprioritisations[0]
-    assert entry["surface"] == "x"
+    assert entry["surface"] == "tiktok"
     assert entry["handle"] == "multi_fixture"
-    assert entry["fan_out"] == ["x", "instagram", "youtube"]
-    assert entry["new_order"] == ["instagram", "youtube", "facebook", "tiktok"]
+    assert entry["fan_out"] == ["tiktok", "facebook", "instagram",
+                                "youtube"]
+    assert entry["new_order"] == ["facebook", "x"]
 
 
 def test_sweep_no_spike_keeps_configured_order(tmp_path):
