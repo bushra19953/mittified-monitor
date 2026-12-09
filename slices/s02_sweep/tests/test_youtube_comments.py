@@ -359,7 +359,8 @@ def test_poll_enforces_pacing_between_calls():
 
 def test_poll_reads_video_ids_from_store_when_none_given(tmp_path):
     rows = [{"platform": "youtube",
-             "source_url": f"https://www.youtube.com/watch?v={VID_A}"}]
+             "source_url": f"https://www.youtube.com/watch?v={VID_A}",
+             "captured_at": NOW}]
     with open(os.path.join(str(tmp_path), "packets.jsonl"), "w",
               encoding="utf-8") as f:
         for row in rows:
@@ -488,3 +489,77 @@ def test_runner_stores_comment_packets(tmp_path):
     report2 = SweepRunner(base=str(tmp_path)).run([adapter], now=NOW)
     assert report2.total_packets == 0
     assert report2.duplicates == 2
+
+
+# --- freshness + cap (2026-12-09) ------------------------------------------
+
+def _store_rows(tmp_path, rows):
+    with open(os.path.join(str(tmp_path), "packets.jsonl"), "w",
+              encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+
+def test_video_ids_from_store_fresh_only_newest_first(tmp_path):
+    """With a sweep time, only videos captured within the window are
+    returned, newest first; stale and undatable rows are excluded."""
+    rows = [
+        {"platform": "youtube", "source_url": URL_A,
+         "captured_at": "2026-12-06T05:00:00+00:00"},  # 1h before NOW
+        {"platform": "youtube", "source_url": URL_B,
+         "captured_at": "2026-12-05T10:00:00+00:00"},  # 20h before NOW
+        {"platform": "youtube", "source_url": URL_C,
+         "captured_at": "2026-12-04T06:00:00+00:00"},  # 48h: stale
+        {"platform": "youtube", "source_url": URL_A,
+         "captured_at": "2026-12-06T05:00:00+00:00"},  # duplicate id
+        {"platform": "youtube",
+         "source_url": "https://www.youtube.com/watch?v=DDD444DDD44"},
+        # no captured_at: undatable, excluded when filtering
+    ]
+    _store_rows(tmp_path, rows)
+    assert video_ids_from_store(str(tmp_path), now=NOW) == [VID_A, VID_B]
+    # Legacy no-now call still returns every id, first-seen order.
+    assert video_ids_from_store(str(tmp_path)) == [
+        VID_A, VID_B, VID_C, "DDD444DDD44"]
+
+
+def test_video_ids_from_store_cap_after_dedupe(tmp_path):
+    rows = [
+        {"platform": "youtube", "source_url": URL_A,
+         "captured_at": "2026-12-06T05:00:00+00:00"},
+        {"platform": "youtube", "source_url": URL_B,
+         "captured_at": "2026-12-06T01:00:00+00:00"},
+        {"platform": "youtube", "source_url": URL_C,
+         "captured_at": "2026-12-05T10:00:00+00:00"},
+    ]
+    _store_rows(tmp_path, rows)
+    assert video_ids_from_store(
+        str(tmp_path), now=NOW, max_items=2) == [VID_A, VID_B]
+
+
+def test_poll_attempts_only_fresh_videos(tmp_path):
+    """Polling from the store must not touch the stale video: the
+    fake backend only routes the fresh URL, so a fetch of the stale
+    one would surface as videos_failed."""
+    rows = [
+        {"platform": "youtube", "source_url": URL_A,
+         "captured_at": "2026-12-06T05:00:00+00:00"},  # fresh
+        {"platform": "youtube", "source_url": URL_C,
+         "captured_at": "2026-12-04T06:00:00+00:00"},  # stale
+    ]
+    _store_rows(tmp_path, rows)
+    opts_seen = []
+
+    class Ctx:
+        now = NOW
+        data_dir = str(tmp_path)
+
+    adapter = YoutubeCommentsAdapter(
+        ytdlp_factory=_make_factory({URL_A: INFO_A}, opts_seen),
+        sleep=lambda s: None,
+        min_interval_s=0,
+    )
+    packets = adapter.poll(ctx=Ctx())
+    assert len(packets) == 2  # INFO_A's two valid comments
+    assert adapter.videos_failed == 0
+    assert adapter.videos_ok == 1

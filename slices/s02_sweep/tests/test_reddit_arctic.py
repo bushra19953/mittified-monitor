@@ -363,9 +363,9 @@ def test_collect_comments_report_counts_failed_posts(tmp_path):
 
     in_path = tmp_path / "in_packets.jsonl"
     rows = [
-        {"platform": "reddit", "kind": "post",
+        {"platform": "reddit", "kind": "post", "captured_at": NOW,
          "source_url": "https://www.reddit.com/r/Pakistan/comments/goodpost/slug/"},
-        {"platform": "reddit", "kind": "post",
+        {"platform": "reddit", "kind": "post", "captured_at": NOW,
          "source_url": "https://www.reddit.com/r/Karachi/comments/badpost/other/"},
     ]
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
@@ -435,11 +435,11 @@ def test_collect_comments_writes_jsonl_and_leaves_input_untouched(tmp_path):
 
     in_path = tmp_path / "in_packets.jsonl"
     rows = [
-        {"platform": "reddit", "kind": "post",
+        {"platform": "reddit", "kind": "post", "captured_at": NOW,
          "source_url": "https://www.reddit.com/r/Pakistan/comments/abc1234/slug/"},
-        {"platform": "reddit", "kind": "post",
+        {"platform": "reddit", "kind": "post", "captured_at": NOW,
          "source_url": "https://www.reddit.com/r/Karachi/comments/xyz9876/other/"},
-        {"platform": "youtube", "kind": "post",
+        {"platform": "youtube", "kind": "post", "captured_at": NOW,
          "source_url": "https://www.youtube.com/watch?v=zzz"},
     ]
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
@@ -477,3 +477,147 @@ def test_collect_comments_writes_jsonl_and_leaves_input_untouched(tmp_path):
     assert {w["metrics"]["post_id"] for w in written} == {
         "abc1234", "xyz9876"}
     assert in_path.read_bytes() == before  # input untouched
+
+
+# --- freshness + cap + circuit breaker (2026-12-09) ----------------------
+
+def _fresh_rows():
+    """Reddit post rows around NOW (2026-12-06T02:00:00+00:00)."""
+    base = "https://www.reddit.com/r/Pakistan/comments/{}/slug/"
+    return [
+        {"platform": "reddit", "kind": "post",
+         "captured_at": "2026-12-06T01:00:00+00:00",  # 1h before NOW
+         "source_url": base.format("fresh1h"), "metrics": {}},
+        {"platform": "reddit", "kind": "post",
+         "captured_at": "2026-12-05T21:00:00+00:00",  # 5h before NOW
+         "source_url": base.format("fresh5h"), "metrics": {}},
+        {"platform": "reddit", "kind": "post",
+         "captured_at": "2026-12-05T06:00:00+00:00",  # 20h before NOW
+         "source_url": base.format("fresh20h"), "metrics": {}},
+        {"platform": "reddit", "kind": "post",
+         "captured_at": "2026-12-04T20:00:00+00:00",  # 30h before NOW
+         "source_url": base.format("stale30h"), "metrics": {}},
+        {"platform": "reddit", "kind": "post",
+         "captured_at": "not-a-time",  # undatable
+         "source_url": base.format("undatable"), "metrics": {}},
+        {"platform": "reddit", "kind": "post",  # no captured_at
+         "source_url": base.format("nocap"), "metrics": {}},
+    ]
+
+
+def test_post_ids_from_packets_fresh_only_newest_first():
+    """With a sweep time, only posts captured within the window are
+    returned, newest first; stale and undatable rows are excluded."""
+    assert reddit_arctic.post_ids_from_packets(
+        _fresh_rows(), now=NOW) == ["fresh1h", "fresh5h", "fresh20h"]
+    # A tighter window drops the 20h post too.
+    assert reddit_arctic.post_ids_from_packets(
+        _fresh_rows(), now=NOW, window_hours=6) == ["fresh1h", "fresh5h"]
+
+
+def test_post_ids_from_packets_cap_after_dedupe():
+    """The per-sweep cap applies after dedupe, newest first."""
+    rows = _fresh_rows()
+    rows.append({"platform": "reddit", "kind": "post",
+                 "captured_at": "2026-12-06T01:00:00+00:00",
+                 "source_url": "https://www.reddit.com/r/Pakistan/comments/fresh1h/slug/",
+                 "metrics": {}})
+    assert reddit_arctic.post_ids_from_packets(
+        rows, now=NOW, max_posts=2) == ["fresh1h", "fresh5h"]
+
+
+def test_fetch_comments_breaker_trips_on_consecutive_timeouts():
+    """A 422 storm must stop the phase fast: after 3 consecutive
+    server timeouts the breaker trips and the remaining posts are
+    never attempted. Live shape 2026-12-09: every request 422d at
+    ~3 posts/min, so the unbroken phase would take ~50 min for 165
+    posts; broken it costs 3 posts x 3 attempts, ~1 min."""
+    calls: list[str] = []
+
+    def opener(url: str) -> bytes:
+        calls.append(url)
+        raise _timeout_422(url)
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch_comments(
+        [f"p{i}" for i in range(10)], now=NOW)
+    assert packets == []
+    assert adapter.comments_breaker_tripped is True
+    assert adapter.comments_posts_tried == 3
+    assert len(calls) == 9  # 3 posts x 3 attempts (1 + 2 retries)
+    assert len(adapter.last_errors) == 3
+    assert all("Timeout" in e for e in adapter.last_errors)
+
+
+def test_fetch_comments_breaker_resets_after_success():
+    """Two timeouts followed by successes must NOT trip the breaker:
+    the streak resets on any success, and every post is attempted."""
+    import json
+
+    calls: list[str] = []
+
+    def opener(url: str) -> bytes:
+        calls.append(url)
+        post_id = urllib.parse.parse_qs(
+            urllib.parse.urlparse(url).query)["link_id"][0]
+        if post_id in ("bad1", "bad2"):
+            raise _timeout_422(url)
+        payload = json.loads(_bytes("arctic_shift_comments_sample.json"))
+        for comment in payload["data"]:
+            comment["link_id"] = f"t3_{post_id}"
+        return json.dumps(payload).encode("utf-8")
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch_comments(
+        ["bad1", "bad2", "good1", "good2", "good3"], now=NOW)
+    assert adapter.comments_breaker_tripped is False
+    assert adapter.comments_posts_tried == 5
+    assert len(packets) == 6  # 2 kept fixture comments x 3 good posts
+    assert len(calls) == 2 * 3 + 3  # 2 bad x 3 attempts + 3 good x 1
+    assert len(adapter.last_errors) == 2
+
+
+def test_fetch_comments_breaker_ignores_non_timeout_failures():
+    """HTTP 500s are per-post failures, not a sick service: they
+    reset the timeout streak and never trip the breaker."""
+    def opener(url: str) -> bytes:
+        raise urllib.error.HTTPError(url, 500, "Server Error", None, None)
+
+    adapter = ArcticShiftAdapter(
+        opener=opener, sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.fetch_comments(["aaa", "bbb", "ccc"], now=NOW)
+    assert packets == []
+    assert adapter.comments_breaker_tripped is False
+    assert adapter.comments_posts_tried == 3
+    assert len(adapter.last_errors) == 3
+
+
+def test_collect_comments_report_marks_breaker_trip(tmp_path):
+    """The collect report says the breaker tripped and how many posts
+    were actually attempted (fewer than the fresh selection)."""
+    import json
+
+    from reddit_arctic import collect_comments_for_packets
+
+    in_path = tmp_path / "in_packets.jsonl"
+    rows = [
+        {"platform": "reddit", "kind": "post", "captured_at": NOW,
+         "source_url": f"https://www.reddit.com/r/Pakistan/comments/p{i}/slug/"}
+        for i in range(5)
+    ]
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
+                       encoding="utf-8")
+    out_path = tmp_path / "out_packets.jsonl"
+    adapter = ArcticShiftAdapter(
+        opener=lambda url: (_ for _ in ()).throw(_timeout_422(url)),
+        sleep=lambda s: None, min_interval_s=0)
+    report = collect_comments_for_packets(
+        str(in_path), str(out_path), adapter=adapter,
+        limit_per_post=25, now=NOW)
+    assert report["breaker_tripped"] is True
+    assert report["posts_tried"] == 3
+    assert report["posts_failed"] == 3
+    assert report["comment_packets"] == 0
+    assert len(report["post_ids"]) == 5  # selection, before the trip

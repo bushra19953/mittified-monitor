@@ -72,6 +72,18 @@ try:
     from s02_sweep.tiktok import _ytdlp_extra_opts
 except ImportError:  # noqa: E402
     from tiktok import _ytdlp_extra_opts  # noqa: E402
+try:
+    from s02_sweep.freshness import (
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
+except ImportError:  # noqa: E402
+    from freshness import (  # noqa: E402
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
 
 # SOP task 78: mine the FIRST 50 comments (newest first).
 DEFAULT_MAX_COMMENTS_PER_VIDEO = 50
@@ -124,18 +136,28 @@ def video_id_from_url(url: str) -> str:
     raise ValueError(f"no YouTube video id found in URL: {url!r}")
 
 
-def video_ids_from_store(data_dir: str) -> list[str]:
+def video_ids_from_store(data_dir: str, now: str | None = None,
+                         window_hours: int = DEFAULT_COMMENTS_WINDOW_HOURS,
+                         max_items: int | None = None) -> list[str]:
     """Video ids of the YouTube packets already in the store, read-only.
 
     Reads ``packets.jsonl`` in ``data_dir`` and returns each distinct
-    YouTube video id in first-seen order. A missing/unreadable store
-    returns [] — the caller decides what that means, the adapter
-    never invents ids. Non-YouTube packets and unparseable URLs are
-    skipped silently.
+    YouTube video id. A missing/unreadable store returns [] — the
+    caller decides what that means, the adapter never invents ids.
+    Non-YouTube packets and unparseable URLs are skipped silently.
+
+    ``now=None`` (default) is the legacy behaviour: every video id in
+    first-seen order, uncapped. Pass the sweep time as ``now`` to get
+    the fresh-only selection (2026-12-09 fix, same grind as Reddit:
+    the store now holds 190 videos but the poll took the 30 OLDEST
+    every sweep, so the newest videos were never attempted): only
+    videos captured within ``window_hours`` of ``now`` are returned,
+    newest first, capped at ``max_items`` — see freshness.py. Rows
+    without a parseable ``captured_at`` are excluded when filtering.
+    The cap applies after dedupe in both modes.
     """
     path = os.path.join(data_dir, "packets.jsonl")
-    ids: list[str] = []
-    seen: set[str] = set()
+    rows: list[dict] = []
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -146,18 +168,26 @@ def video_ids_from_store(data_dir: str) -> list[str]:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if record.get("platform") != "youtube":
-                    continue
-                try:
-                    video_id = video_id_from_url(
-                        str(record.get("source_url") or ""))
-                except ValueError:
-                    continue
-                if video_id not in seen:
-                    seen.add(video_id)
-                    ids.append(video_id)
+                rows.append(record)
     except OSError:
         return []
+    if now is not None:
+        rows = fresh_rows(rows, now, window_hours=window_hours)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for record in rows:
+        if record.get("platform") != "youtube":
+            continue
+        try:
+            video_id = video_id_from_url(
+                str(record.get("source_url") or ""))
+        except ValueError:
+            continue
+        if video_id not in seen:
+            seen.add(video_id)
+            ids.append(video_id)
+            if max_items is not None and len(ids) >= max(0, int(max_items)):
+                break
     return ids
 
 
@@ -269,11 +299,16 @@ class YoutubeCommentsAdapter:
     def __init__(self, video_ids=None,
                  max_videos: int = DEFAULT_MAX_VIDEOS,
                  max_comments_per_video: int = DEFAULT_MAX_COMMENTS_PER_VIDEO,
+                 window_hours: int = DEFAULT_COMMENTS_WINDOW_HOURS,
                  ytdlp_factory=None, sleep=None,
                  min_interval_s: float = 2.0):
         self.video_ids = list(video_ids) if video_ids else None
         self.max_videos = max(1, int(max_videos))
         self.max_comments_per_video = max(1, int(max_comments_per_video))
+        # Freshness window for the store read in poll() (2026-12-09):
+        # only videos captured within this many hours of the sweep
+        # time are attempted, newest first (see freshness.py).
+        self.window_hours = max(0, int(window_hours))
         self._ytdlp_factory = ytdlp_factory or _default_ytdlp_factory
         self._sleep = sleep or time.sleep
         self._min_interval_s = min_interval_s
@@ -354,7 +389,12 @@ class YoutubeCommentsAdapter:
         data_dir = getattr(ctx, "data_dir", "") if ctx is not None else ""
         video_ids = self.video_ids
         if video_ids is None:
-            video_ids = video_ids_from_store(data_dir) if data_dir else []
+            # Fresh-only store read (2026-12-09): the old call took
+            # the 30 OLDEST videos every sweep, so new videos never
+            # got their comments attempted.
+            video_ids = video_ids_from_store(
+                data_dir, now=now, window_hours=self.window_hours,
+                max_items=self.max_videos) if data_dir else []
         packets: list[AssetPacket] = []
         for video_id in video_ids[: self.max_videos]:
             info = self._fetch_video(video_id)

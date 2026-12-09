@@ -119,6 +119,18 @@ try:
     from s02_sweep.tiktok import _HOST_LAST_FETCH as _SHARED_HOST_CLOCK
 except ImportError:  # noqa: E402
     from tiktok import _HOST_LAST_FETCH as _SHARED_HOST_CLOCK  # noqa: E402
+try:
+    from s02_sweep.freshness import (
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
+except ImportError:  # noqa: E402
+    from freshness import (  # noqa: E402
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
 TIKTOK_HOST = "www.tiktok.com"
 
 _VIDEO_ID_RE = re.compile(r"/video/(\d+)")
@@ -130,19 +142,33 @@ def video_id_from_url(url: str) -> str:
     return match.group(1) if match else ""
 
 
-def videos_from_clip_packets(packets) -> list[dict]:
+def videos_from_clip_packets(packets, now: str | None = None,
+                             window_hours: int = DEFAULT_COMMENTS_WINDOW_HOURS,
+                             max_items: int | None = None) -> list[dict]:
     """TikTok clip packets -> ``[{video_id, uploader, url}]``.
 
     Only packets with platform "tiktok" and kind "clip" and a
-    parseable ``/video/<id>`` URL are used, in store order, deduped
-    by video id. The uploader is the clip's creator_handle without
-    the "@". These are the REAL video ids the comments endpoint is
-    fed — never guessed ids (the endpoint answers garbage for a
-    bogus id, so only store-verified ids are ever requested).
+    parseable ``/video/<id>`` URL are used, deduped by video id. The
+    uploader is the clip's creator_handle without the "@". These are
+    the REAL video ids the comments endpoint is fed — never guessed
+    ids (the endpoint answers garbage for a bogus id, so only
+    store-verified ids are ever requested).
+
+    ``now=None`` (default) is the legacy behaviour: every clip video
+    in first-seen order, uncapped. Pass the sweep time as ``now`` to
+    get the fresh-only selection (2026-12-09 fix, same grind as
+    Reddit — every sweep re-attempted all 33 stored clips): only
+    clips captured within ``window_hours`` of ``now`` are returned,
+    newest first, capped at ``max_items`` — see freshness.py. Rows
+    without a parseable ``captured_at`` are excluded when filtering.
+    The cap applies after dedupe in both modes.
     """
+    rows = list(packets or [])
+    if now is not None:
+        rows = fresh_rows(rows, now, window_hours=window_hours)
     videos: list[dict] = []
     seen: set[str] = set()
-    for packet in packets or []:
+    for packet in rows:
         platform = getattr(packet, "platform", None)
         if platform is None and isinstance(packet, dict):
             platform = packet.get("platform")
@@ -166,6 +192,8 @@ def videos_from_clip_packets(packets) -> list[dict]:
             "uploader": str(handle or "").lstrip("@"),
             "url": str(url or ""),
         })
+        if max_items is not None and len(videos) >= max(0, int(max_items)):
+            break
     return videos
 
 
@@ -303,10 +331,17 @@ class TikTokCommentsAdapter:
     feed_url = "tiktok-comments"
 
     def __init__(self, videos=None, max_comments_per_video: int = 50,
+                 max_videos: int = DEFAULT_COMMENTS_MAX_ITEMS,
                  opener=None, sleep=None, min_interval_s: float = 2.0):
         self.videos = [dict(v) for v in (videos or [])
                        if v.get("video_id")]
         self.max_comments_per_video = max(1, int(max_comments_per_video))
+        # Per-sweep cap on videos attempted (2026-12-09): the old
+        # code polled every video in the list, so the set grew
+        # without bound as the store grew. Selection is fresh-only
+        # (see videos_from_clip_packets); this slice is the final
+        # guard in poll().
+        self.max_videos = max(1, int(max_videos))
         self._opener = opener or _default_opener
         self._sleep = sleep or time.sleep
         self._min_interval_s = min_interval_s
@@ -395,7 +430,7 @@ class TikTokCommentsAdapter:
         self.skipped_videos = []
         self.last_errors = []
         packets: list[AssetPacket] = []
-        for video in self.videos:
+        for video in self.videos[: self.max_videos]:
             try:
                 packets.extend(
                     self.fetch_video_comments(video, now=now))

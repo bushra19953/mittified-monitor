@@ -401,3 +401,71 @@ def test_runner_stores_comment_packets(tmp_path):
     report2 = SweepRunner(base=str(tmp_path)).run([adapter], now=NOW)
     assert report2.total_packets == 0
     assert report2.duplicates == 3
+
+
+# --- freshness + cap (2026-12-09) ------------------------------------------
+
+def _fresh_clips():
+    """TikTok clip packets around NOW (2026-12-06T06:00:00+00:00)."""
+    base = "https://www.tiktok.com/@{}/video/{}"
+
+    def clip(vid, handle, captured_at):
+        return AssetPacket(
+            packet_id=f"tiktok-{vid}", source_url=base.format(handle, vid),
+            captured_at=captured_at, creator_handle=f"@{handle}",
+            platform="tiktok", kind="clip", text="caption")
+
+    return [
+        clip(VID_A, "creator_alpha", "2026-12-06T05:00:00+00:00"),  # 1h
+        clip(VID_B, "creator_beta", "2026-12-06T01:00:00+00:00"),  # 5h
+        clip("3333333333333333333", "creator_gamma",
+             "2026-12-05T10:00:00+00:00"),  # 20h
+        clip("4444444444444444444", "creator_delta",
+             "2026-12-04T06:00:00+00:00"),  # 48h: stale
+        clip(VID_A, "creator_alpha", "2026-12-06T05:00:00+00:00"),  # dup
+    ]
+
+
+def test_videos_from_clip_packets_fresh_only_newest_first():
+    """With a sweep time, only clips captured within the window are
+    returned, newest first; the stale clip is excluded."""
+    assert videos_from_clip_packets(_fresh_clips(), now=NOW) == [
+        {"video_id": VID_A, "uploader": "creator_alpha", "url": URL_A},
+        {"video_id": VID_B, "uploader": "creator_beta", "url": URL_B},
+        {"video_id": "3333333333333333333", "uploader": "creator_gamma",
+         "url": "https://www.tiktok.com/@creator_gamma/video/3333333333333333333"},
+    ]
+    # Legacy no-now call still returns every clip, first-seen order.
+    assert [v["video_id"] for v in videos_from_clip_packets(
+        _fresh_clips())] == [
+        VID_A, VID_B, "3333333333333333333", "4444444444444444444"]
+
+
+def test_videos_from_clip_packets_cap_after_dedupe():
+    assert [v["video_id"] for v in videos_from_clip_packets(
+        _fresh_clips(), now=NOW, max_items=2)] == [VID_A, VID_B]
+
+
+def test_poll_caps_videos_at_max_videos():
+    """The poll must not attempt more videos than max_videos, even
+    when the list is longer — the old code polled every video given."""
+    vids = [VID_A, VID_B, "3333333333333333333",
+            "4444444444444444444", "5555555555555555555"]
+    videos = [{"video_id": v, "uploader": f"creator_{i}",
+               "url": f"https://www.tiktok.com/@creator_{i}/video/{v}"}
+              for i, v in enumerate(vids)]
+    pages = {}
+    for v in vids:
+        pages[(v, 0)] = _page([_comment(f"90000000000000000{v[-2:]}", v,
+                                        "commenter_one", "Commenter One",
+                                        "fresh comment")])
+    opener = FakeOpener(pages)
+    adapter = TikTokCommentsAdapter(
+        videos=videos, max_videos=2, opener=opener,
+        sleep=lambda s: None, min_interval_s=0)
+    packets = adapter.poll(ctx=None)
+    assert len(packets) == 2
+    attempted = {urllib.parse.parse_qs(
+        urllib.parse.urlparse(r.full_url).query)["aweme_id"][0]
+        for r in opener.requests}
+    assert attempted == {VID_A, VID_B}

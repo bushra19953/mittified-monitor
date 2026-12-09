@@ -47,7 +47,7 @@ def _fixture_path() -> str:
 
 
 def _run_sweep() -> int:
-    from mittified_monitor.core.models import data_dir
+    from mittified_monitor.core.models import data_dir, utcnow
     from s02_sweep.config import load_config
     from s02_sweep.rss import RssAdapter
     from s02_sweep.sweep import RecordedSampleAdapter, SweepRunner
@@ -180,7 +180,9 @@ def _run_sweep() -> int:
         adapters.append(YoutubeCommentsAdapter(
             max_videos=_cfg_int("youtube_comments", "max_videos", 30),
             max_comments_per_video=_cfg_int(
-                "youtube_comments", "max_comments_per_video", 50)))
+                "youtube_comments", "max_comments_per_video", 50),
+            window_hours=_cfg_int(
+                "youtube_comments", "window_hours", 24)))
         if cfg.has_section("tiktok"):
             from s02_sweep.tiktok_comments import (
                 TikTokCommentsAdapter, comments_from_config,
@@ -190,8 +192,15 @@ def _run_sweep() -> int:
             if _tt_enabled:
                 _clip_rows = _JsonlStore("packets", base=base).read_all()
                 adapters.append(TikTokCommentsAdapter(
-                    videos=videos_from_clip_packets(_clip_rows),
-                    max_comments_per_video=_tt_per_video))
+                    videos=videos_from_clip_packets(
+                        _clip_rows, now=utcnow(),
+                        window_hours=_cfg_int(
+                            "tiktok", "comments_window_hours", 24),
+                        max_items=_cfg_int(
+                            "tiktok", "comments_max_videos", 30)),
+                    max_comments_per_video=_tt_per_video,
+                    max_videos=_cfg_int(
+                        "tiktok", "comments_max_videos", 30)))
     # Sweep caps come from config.ini [sweep] (defaults match the
     # SweepRunner defaults) so the total budget grows with the feed set
     # instead of starving later feeds on a fresh dir.
@@ -226,14 +235,25 @@ def _run_sweep() -> int:
             _store = _JsonlStore("packets", base=base)
             _seen = {r.get("packet_id") for r in _store.read_all()
                      if r.get("packet_id")}
-            _post_ids = post_ids_from_packets(_store.read_all())
+            # Fresh-only + capped (2026-12-09): the old call returned
+            # all 165 stored post ids and ground the sweep.
+            _post_ids = post_ids_from_packets(
+                _store.read_all(), now=utcnow(),
+                window_hours=_cfg_int("reddit_comments", "window_hours", 24),
+                max_posts=_cfg_int("reddit_comments", "max_posts", 30))
             for _packet in reddit_adapter.fetch_comments(
-                    _post_ids, limit_per_post=25):
+                    _post_ids, limit_per_post=25,
+                    max_consecutive_timeouts=_cfg_int(
+                        "reddit_comments", "max_consecutive_timeouts", 3)):
                 if _packet.packet_id and _packet.packet_id in _seen:
                     continue
                 _store.append(to_dict(_packet))
                 if _packet.packet_id:
                     _seen.add(_packet.packet_id)
+            if getattr(reddit_adapter, "comments_breaker_tripped", False):
+                print("reddit-comments: circuit breaker tripped — "
+                      "consecutive Arctic Shift timeouts; comments "
+                      "phase stopped early for this sweep")
         except Exception as exc:  # noqa: BLE001 — contained, reported
             print(f"reddit-comments: failed ({type(exc).__name__}: {exc})")
     if had_real_adapters:

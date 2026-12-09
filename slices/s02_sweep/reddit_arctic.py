@@ -98,7 +98,19 @@ Noise pruning (SOP task 55) applied at ingest, documented here:
   notices ("Your submission has been automatically removed..."),
   not discussion. Verified live: post 1ydwowy's only comment is one.
 * Empty bodies are skipped.
+
+Freshness + cap + circuit breaker (2026-12-09): the morning sweep
+ground through ALL 165 stored Reddit post ids (~3 posts/min while
+Arctic Shift 422-timed-out on every request, ~50 min for zero
+packets). ``post_ids_from_packets`` now takes the sweep time and
+returns only posts captured within ``window_hours`` (default 24h),
+newest first, capped at ``max_posts`` (default 30) — see
+freshness.py. ``fetch_comments`` stops the phase after
+``max_consecutive_timeouts`` (default 3) server-timeout failures in
+a row and records the trip instead of grinding the rest of the list.
 """
+
+from __future__ import annotations
 
 from __future__ import annotations
 
@@ -117,6 +129,22 @@ from datetime import datetime, timedelta, timezone
 
 from mittified_monitor.core.models import AssetPacket, utcnow
 from mittified_monitor.core.store import JsonlStore
+
+# Dual import context: under `python -m mittified_monitor` the slices/
+# dir is on sys.path (package form works); slice tests run with the
+# slice dir itself on sys.path (bare form works).
+try:
+    from s02_sweep.freshness import (
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
+except ImportError:  # noqa: E402
+    from freshness import (  # noqa: E402
+        DEFAULT_COMMENTS_MAX_ITEMS,
+        DEFAULT_COMMENTS_WINDOW_HOURS,
+        fresh_rows,
+    )
 
 BASE_URL = "https://arctic-shift.photon-reddit.com"
 REDDIT_URL = "https://www.reddit.com"
@@ -146,6 +174,25 @@ _BOT_AUTHORS = {"AutoModerator"}
 # on top of the >= 2s host pacing. A retry that still times out is a
 # skip, not a failure of the run (see fetch_comments).
 _COMMENT_TIMEOUT_BACKOFF_S = (5.0, 10.0)
+
+# Circuit breaker for a timeout storm (2026-12-09): after this many
+# CONSECUTIVE server-timeout failures, fetch_comments stops attempting
+# further posts this sweep. The 2026-12-09 morning sweep ground
+# through all 165 stored post ids at ~3 posts/min (each 422 cost 3
+# attempts x pacing + backoff) for zero packets; with the breaker the
+# worst case is 3 posts x ~21s ≈ 1 min, then the phase ends and the
+# sweep moves on. A single isolated timeout is still retried (defect
+# B); only a streak trips the breaker. Non-timeout failures reset
+# the streak — they are per-post, not a sick service.
+DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3
+
+
+class ArcticShiftTimeoutError(RuntimeError):
+    """Final failure of a comments fetch on Arctic Shift's server-side
+    timeout (HTTP 422, body "Timeout. Maybe slow down a bit") after
+    all retries. A distinct type (still a RuntimeError) so
+    ``fetch_comments`` can count consecutive timeouts for its circuit
+    breaker without string-matching error text."""
 
 
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -293,16 +340,29 @@ def _comment_to_packet(comment: dict, now: str) -> AssetPacket | None:
     )
 
 
-def post_ids_from_packets(packets) -> list[str]:
-    """Bare Reddit post ids from stored post packets, in first-seen order.
+def post_ids_from_packets(packets, now=None,
+                          window_hours: int = DEFAULT_COMMENTS_WINDOW_HOURS,
+                          max_posts: int | None = None) -> list[str]:
+    """Bare Reddit post ids from stored post packets.
 
     Accepts dicts (as read from packets.jsonl) or AssetPacket objects.
     Only platform="reddit" kind="post" rows contribute; anything else
     is ignored. Read-only — the input is never modified.
+
+    ``now=None`` (default) is the legacy behaviour: every post id in
+    first-seen order, uncapped. Pass the sweep time as ``now`` to get
+    the fresh-only selection (2026-12-09 fix): only posts captured
+    within ``window_hours`` of ``now`` are returned, newest first,
+    capped at ``max_posts`` — see freshness.py. Rows without a
+    parseable ``captured_at`` are excluded when filtering. The cap
+    applies after dedupe in both modes.
     """
+    rows = list(packets or [])
+    if now is not None:
+        rows = fresh_rows(rows, now, window_hours=window_hours)
     seen: set[str] = set()
     ids: list[str] = []
-    for row in packets:
+    for row in rows:
         if isinstance(row, AssetPacket):
             platform, kind = row.platform, row.kind
             url = row.source_url
@@ -322,6 +382,8 @@ def post_ids_from_packets(packets) -> list[str]:
         if post_id not in seen:
             seen.add(post_id)
             ids.append(post_id)
+            if max_posts is not None and len(ids) >= max(0, int(max_posts)):
+                break
     return ids
 
 
@@ -354,6 +416,10 @@ class ArcticShiftAdapter:
         # counts packets, so the adapter prints each failure to stderr
         # and keeps it here for callers to inspect.
         self.last_errors: list[str] = []
+        # Comments circuit-breaker state (2026-12-09): set by
+        # fetch_comments when consecutive server timeouts trip it.
+        self.comments_breaker_tripped: bool = False
+        self.comments_posts_tried: int = 0
 
     @staticmethod
     def _default_opener(url: str) -> bytes:
@@ -509,6 +575,10 @@ class ArcticShiftAdapter:
                     continue
                 suffix = (f" (after {attempt} attempts)"
                           if attempt > 1 else "")
+                if _is_server_timeout(exc, detail):
+                    raise ArcticShiftTimeoutError(
+                        f"Arctic Shift HTTP {exc.code} for comments on "
+                        f"{post_id}: {detail}{suffix}") from exc
                 raise RuntimeError(
                     f"Arctic Shift HTTP {exc.code} for comments on "
                     f"{post_id}: {detail}{suffix}") from exc
@@ -535,7 +605,8 @@ class ArcticShiftAdapter:
 
     def fetch_comments(self, post_ids, now: str | None = None,
                        limit_per_post: int = 25,
-                       max_retries: int = 2) -> list[AssetPacket]:
+                       max_retries: int = 2,
+                       max_consecutive_timeouts: int = DEFAULT_MAX_CONSECUTIVE_TIMEOUTS) -> list[AssetPacket]:
         """Comments for many posts. A single post failing (timeout /
         HTTP error) is contained like ``fetch``: its error is recorded
         in ``last_errors`` and printed to stderr, and the rest still
@@ -545,21 +616,53 @@ class ArcticShiftAdapter:
         not abort the run). An empty result with errors recorded is a
         reportable outcome, never a silent one: callers check
         ``last_errors`` / the collect report's ``errors``. An empty
-        ``post_ids`` returns []."""
+        ``post_ids`` returns [].
+
+        Circuit breaker (2026-12-09): after
+        ``max_consecutive_timeouts`` server-timeout failures in a row
+        the phase stops — the service is sick, and grinding the rest
+        of the list at ~3 posts/min buys nothing. The trip is recorded
+        in ``last_errors``, ``comments_breaker_tripped`` is set, and
+        the packets collected so far are returned. A success or a
+        non-timeout failure resets the streak. ``comments_posts_tried``
+        counts the posts actually attempted (fewer than len(post_ids)
+        when the breaker trips).
+        """
         now = now or utcnow()
         packets: list[AssetPacket] = []
         errors: list[str] = []
         self.last_errors = errors
+        self.comments_breaker_tripped = False
+        self.comments_posts_tried = 0
+        consecutive_timeouts = 0
         for post_id in post_ids:
+            self.comments_posts_tried += 1
             try:
                 found = self.fetch_comments_for_post(
                     post_id, now=now, limit=limit_per_post,
                     max_retries=max_retries)
+            except ArcticShiftTimeoutError as exc:
+                consecutive_timeouts += 1
+                errors.append(str(exc))
+                print(f"ArcticShift comments: {post_id} failed: {exc}",
+                      file=sys.stderr)
+                if consecutive_timeouts >= max(1, int(max_consecutive_timeouts)):
+                    self.comments_breaker_tripped = True
+                    # Phase-level trip, NOT a per-post error: it must
+                    # not inflate posts_failed (len(last_errors)).
+                    print("ArcticShift comments: circuit breaker tripped "
+                          f"({consecutive_timeouts} consecutive server "
+                          "timeouts); stopping comments for this sweep",
+                          file=sys.stderr)
+                    break
+                continue
             except (RuntimeError, ValueError) as exc:
+                consecutive_timeouts = 0
                 errors.append(str(exc))
                 print(f"ArcticShift comments: {post_id} failed: {exc}",
                       file=sys.stderr)
                 continue
+            consecutive_timeouts = 0
             packets.extend(found)
         return packets
 
@@ -568,16 +671,25 @@ def collect_comments_for_packets(packets_path: str, out_path: str,
                                  adapter: ArcticShiftAdapter | None = None,
                                  max_posts: int | None = None,
                                  limit_per_post: int = 25,
-                                 now: str | None = None) -> dict:
+                                 now: str | None = None,
+                                 window_hours: int = DEFAULT_COMMENTS_WINDOW_HOURS,
+                                 max_consecutive_timeouts: int = DEFAULT_MAX_CONSECUTIVE_TIMEOUTS) -> dict:
     """Read post packets (read-only), fetch their comments, append the
     comment packets to ``out_path`` as JSONL via the core store.
 
-    Returns a run report: ``{"post_ids": [...], "posts_tried": n,
-    "posts_failed": n, "comment_packets": n, "per_post": {post_id: count},
-    "errors": [...]}``. A post whose comments call fails (e.g. a
-    server-side timeout 422 after retries) is skipped with its reason
-    in ``errors`` — the report is still returned, never raised. The
-    input file is only read, never written.
+    Only posts captured within ``window_hours`` of ``now`` are
+    attempted (freshness filter, 2026-12-09 — the whole-store list
+    ground the 2026-12-09 morning sweep), newest first, capped at
+    ``max_posts``. Returns a run report: ``{"post_ids": [...],
+    "posts_tried": n, "posts_failed": n, "comment_packets": n,
+    "per_post": {post_id: count}, "errors": [...],
+    "breaker_tripped": bool}``. ``post_ids`` is the fresh+capped
+    selection; ``posts_tried`` is how many were actually attempted
+    (fewer when the timeout circuit breaker trips). A post whose
+    comments call fails (e.g. a server-side timeout 422 after
+    retries) is skipped with its reason in ``errors`` — the report
+    is still returned, never raised. The input file is only read,
+    never written.
     """
     adapter = adapter or ArcticShiftAdapter()
     rows: list[dict] = []
@@ -586,11 +698,11 @@ def collect_comments_for_packets(packets_path: str, out_path: str,
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
-    post_ids = post_ids_from_packets(rows)
-    if max_posts is not None:
-        post_ids = post_ids[:max(0, int(max_posts))]
-    packets = adapter.fetch_comments(post_ids, now=now,
-                                     limit_per_post=limit_per_post)
+    post_ids = post_ids_from_packets(
+        rows, now=now, window_hours=window_hours, max_posts=max_posts)
+    packets = adapter.fetch_comments(
+        post_ids, now=now, limit_per_post=limit_per_post,
+        max_consecutive_timeouts=max_consecutive_timeouts)
     out_dir, out_name = os.path.split(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
     # JsonlStore appends ".jsonl" to the name itself; strip it so the
@@ -605,11 +717,14 @@ def collect_comments_for_packets(packets_path: str, out_path: str,
         per_post[key] = per_post.get(key, 0) + 1
     return {
         "post_ids": post_ids,
-        "posts_tried": len(post_ids),
+        "posts_tried": getattr(adapter, "comments_posts_tried",
+                               len(post_ids)),
         "posts_failed": len(adapter.last_errors),
         "comment_packets": len(packets),
         "per_post": per_post,
         "errors": list(adapter.last_errors),
+        "breaker_tripped": bool(getattr(
+            adapter, "comments_breaker_tripped", False)),
     }
 
 
@@ -633,6 +748,10 @@ def main(argv=None) -> int:
                              "appended)")
     parser.add_argument("--max-posts", type=int, default=None,
                         help="cap on posts to fetch comments for")
+    parser.add_argument("--window-hours", type=int, default=24,
+                        help="only posts captured within this many hours "
+                             "of now are attempted (freshness filter, "
+                             "2026-12-09)")
     parser.add_argument("--limit", type=int, default=25,
                         help="max comments per post")
     parser.add_argument("--min-interval-s", type=float, default=2.0,
@@ -641,7 +760,8 @@ def main(argv=None) -> int:
     adapter = ArcticShiftAdapter(min_interval_s=args.min_interval_s)
     report = collect_comments_for_packets(
         args.packets, args.out, adapter=adapter,
-        max_posts=args.max_posts, limit_per_post=args.limit)
+        max_posts=args.max_posts, limit_per_post=args.limit,
+        now=utcnow(), window_hours=args.window_hours)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 

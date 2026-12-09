@@ -101,6 +101,11 @@ per_handle = 10
 # Set a key to false to disable that collector in the sweep.
 comments_enabled = true
 comments_per_video = 50
+# Freshness + cap for the comments selector (2026-12-09): only clips
+# captured within comments_window_hours of the sweep time are
+# attempted, newest first, at most comments_max_videos per sweep.
+comments_max_videos = 30
+comments_window_hours = 24
 stories_enabled = true
 
 [youtube_comments]
@@ -109,6 +114,20 @@ stories_enabled = true
 # The sweep's per-adapter cap also applies (see [sweep]).
 max_videos = 30
 max_comments_per_video = 50
+# Freshness window for the store read (2026-12-09): only videos
+# captured within window_hours of the sweep time are attempted,
+# newest first (see freshness.py).
+window_hours = 24
+
+[reddit_comments]
+# Freshness + cap + circuit breaker for Reddit comments via Arctic
+# Shift (2026-12-09): only posts captured within window_hours of
+# the sweep time are attempted, newest first, at most max_posts per
+# sweep; after max_consecutive_timeouts server-timeout failures in
+# a row the comments phase stops for this sweep.
+window_hours = 24
+max_posts = 30
+max_consecutive_timeouts = 3
 
 [mirrors]
 # Public mirrors / RSS endpoints per surface, comma-separated.
